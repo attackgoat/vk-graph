@@ -1,35 +1,55 @@
 //! Native window presentation types.
 
+mod presentation;
+
 use {
+    self::presentation::{LowLatency, PresentationTiming},
     super::{
         DriverError, Surface,
         device::Device,
         fence::Fence,
         image::{Image, ImageInfo},
+        wsi::{self, raw},
     },
     ash::vk::{self, Handle as _},
     derive_builder::Builder,
-    log::{Level, debug, error, info, log, trace, warn},
+    log::{Level, debug, info, log, trace, warn},
+    smallvec::SmallVec,
     std::{
         cell::RefCell,
         error::Error,
         fmt::{Display, Formatter},
         iter::FusedIterator,
-        marker::PhantomData,
-        mem::replace,
         ops::{Deref, Index},
         slice,
+        sync::atomic::{AtomicU64, Ordering},
         thread::panicking,
+        time::{Duration, Instant},
     },
 };
 
-#[cfg(feature = "checked")]
-use std::sync::atomic::{AtomicU64, Ordering};
+/// `VK_PRESENT_MODE_FIFO_LATEST_READY_KHR`.
+pub const FIFO_LATEST_READY: vk::PresentModeKHR =
+    vk::PresentModeKHR::from_raw(raw::PresentModeKHR::FIFO_LATEST_READY.as_raw());
+
+const SHUTDOWN_PRESENT_TIMEOUT_NS: u64 = 250_000_000;
 
 #[derive(Clone, Copy, Debug)]
 enum AcquireImageError {
     OutOfDate,
     Swapchain(SwapchainError),
+}
+
+fn map_swapchain_driver_error(err: vk::Result) -> SwapchainError {
+    match err {
+        vk::Result::ERROR_DEVICE_LOST => SwapchainError::DeviceLost,
+        vk::Result::ERROR_SURFACE_LOST_KHR => SwapchainError::SurfaceLost,
+        vk::Result::ERROR_OUT_OF_DATE_KHR => SwapchainError::NotReady,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
+            DriverError::OutOfMemory.into()
+        }
+        _ => DriverError::Unsupported.into(),
+    }
 }
 
 impl From<SwapchainError> for AcquireImageError {
@@ -62,6 +82,9 @@ pub struct EffectiveSwapchainInfo {
     /// The active sharing mode used for swapchain images.
     pub image_sharing_mode: vk::SharingMode,
 
+    /// Whether NVIDIA low-latency mode was enabled for the live swapchain.
+    pub low_latency: bool,
+
     min_image_count: u32,
 
     /// The active transform applied to presented images.
@@ -72,6 +95,9 @@ pub struct EffectiveSwapchainInfo {
 
     /// Timeout in nanoseconds used when presenting an image.
     pub present_timeout: u64,
+
+    /// Whether presentation timing was requested when creating the live swapchain.
+    pub present_timing: bool,
 
     /// The active format and color space of the surface.
     pub surface: vk::SurfaceFormatKHR,
@@ -86,39 +112,9 @@ impl EffectiveSwapchainInfo {
         Default::default()
     }
 
-    /// Converts an `EffectiveSwapchainInfo` into an `EffectiveSwapchainInfoBuilder`.
+    /// Converts the effective information into a `SwapchainInfoBuilder`.
     pub fn into_builder(self) -> SwapchainInfoBuilder {
-        let Self {
-            acquire_timeout,
-            clipped,
-            composite_alpha,
-            height,
-            image_array_layers,
-            image_count: _,
-            image_sharing_mode,
-            min_image_count,
-            pre_transform,
-            present_timeout,
-            present_mode,
-            surface,
-            width,
-        } = self;
-
-        SwapchainInfo {
-            acquire_timeout,
-            clipped,
-            composite_alpha,
-            height,
-            image_array_layers,
-            image_sharing_mode,
-            min_image_count,
-            pre_transform,
-            present_mode,
-            present_timeout,
-            surface,
-            width,
-        }
-        .into_builder()
+        self.into_requested_info().into_builder()
     }
 
     /// Converts this effective runtime info back into requested swapchain info.
@@ -126,9 +122,6 @@ impl EffectiveSwapchainInfo {
         SwapchainInfo::from(self)
     }
 }
-
-#[derive(Debug)]
-struct Live;
 
 /// Describes one swapchain image to present.
 #[derive(Debug)]
@@ -143,6 +136,28 @@ pub struct PresentInfo<'a> {
     ///
     /// Vulkan applies the flattened semaphore list to the whole present batch, not just this image.
     pub wait_semaphores: &'a [vk::Semaphore],
+}
+
+/// Optional pacing and feedback settings for a single present.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PresentOptions {
+    /// Desired display time in an absolute, calibrated clock domain.
+    pub target_time: Option<Instant>,
+
+    /// Permit the nearest refresh cycle even if it starts before `target_time`.
+    pub nearest_refresh_cycle: bool,
+
+    /// Requests asynchronous timing feedback, even when `target_time` is `None`.
+    pub collect_timing: bool,
+
+    /// Starts an NVIDIA metering batch of 1 to 8 presents, if supported.
+    pub meter_frames: Option<u32>,
+
+    /// Emits low-latency markers for an application-rendered frame.
+    pub real_frame: bool,
+
+    /// Emits out-of-band low-latency markers for a generated frame followed by its real frame.
+    pub generated_frame: bool,
 }
 
 /// Result of one image in a queue presentation batch.
@@ -264,13 +279,6 @@ impl PresentBatchError {
             source,
         }
     }
-
-    fn with_results(source: PresentFailure, results: &[PresentResult]) -> Self {
-        Self {
-            results: results.iter().copied().map(Some).collect(),
-            source,
-        }
-    }
 }
 
 impl Display for PresentBatchError {
@@ -323,6 +331,19 @@ impl Iterator for PresentBatchIntoIter {
     }
 }
 
+/// Outcome of waiting on the NVIDIA low-latency timeline semaphore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LatencySleepStatus {
+    /// The semaphore signaled before the timeout.
+    Signaled,
+
+    /// No wait was needed or the swapchain did not support it.
+    Skipped,
+
+    /// The signal is still pending after the bounded wait.
+    TimedOut,
+}
+
 /// Reason an image was not queued for presentation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PresentError {
@@ -358,6 +379,94 @@ pub enum PresentFailure {
     SurfaceLost,
 }
 
+/// An ID assigned to an accepted presentation on a particular swapchain generation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PresentId {
+    generation: SwapchainGeneration,
+    id: u64,
+    wait: Option<PresentWaitBackend>,
+}
+
+impl PresentId {
+    /// The generation on which this presentation was queued.
+    pub fn generation(self) -> SwapchainGeneration {
+        self.generation
+    }
+
+    /// The nonzero Vulkan present ID, which increases within a generation.
+    pub fn get(self) -> u64 {
+        self.id
+    }
+}
+
+/// Timing feedback for a previously accepted presentation.
+#[derive(Clone, Copy, Debug)]
+pub struct PresentTimingSample {
+    /// The presentation that requested feedback.
+    pub id: PresentId,
+
+    /// Approximate display time, or `None` when the display stage did not complete or cannot be
+    /// converted to the host clock.
+    pub scanout: Option<Instant>,
+
+    /// The display stage used for `scanout`.
+    pub stage: Option<PresentTimingStage>,
+}
+
+/// The Vulkan display event used to estimate a presentation's scanout time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresentTimingStage {
+    /// The first pixel left the presentation engine, before the display made it visible.
+    FirstPixelOut,
+
+    /// The display reported the first visible pixel.
+    FirstPixelVisible,
+}
+
+impl PresentTimingStage {
+    fn nearest(stages: raw::PresentStageFlagsEXT) -> Option<Self> {
+        [Self::FirstPixelVisible, Self::FirstPixelOut]
+            .into_iter()
+            .find(|stage| stages.contains(stage.flags()))
+    }
+
+    fn flags(self) -> raw::PresentStageFlagsEXT {
+        match self {
+            Self::FirstPixelOut => raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT,
+            Self::FirstPixelVisible => raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE,
+        }
+    }
+}
+
+/// Refresh timing observed by the live swapchain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PresentationRefresh {
+    /// Minimum display refresh period.
+    pub minimum: Duration,
+
+    /// Whether the presentation engine reports that it is operating in variable refresh mode.
+    pub variable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PresentWaitBackend {
+    Legacy,
+    Wait2,
+}
+
+/// The result of waiting for a specific presentation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresentWaitStatus {
+    /// The presentation completed according to the active present-wait extension.
+    Complete,
+
+    /// The deadline expired before the presentation completed.
+    Timeout,
+
+    /// The ID belongs to a different generation, or WSI invalidated the presentation.
+    OutOfDate,
+}
+
 impl Display for PresentFailure {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -384,24 +493,107 @@ impl Error for PresentFailure {
 
 #[derive(Debug)]
 struct PresentRetirement {
+    completed_present_ids: [u64; 2],
+    // None means never queued; a queued present can have no ID or no wait extension.
+    image_presents: Box<[Option<QueuedPresent>]>,
     next_present_id: u64,
-    image_present_ids: Box<[Option<u64>]>,
-    present_pending: bool,
-    queue: Option<QueueAddress>,
-    use_present_wait: bool,
+    present_id2: bool,
+    wait_legacy: bool,
+    wait2: bool,
 }
 
 impl PresentRetirement {
-    fn new(image_count: usize, use_present_wait: bool) -> Self {
+    fn new(image_count: usize, present_id2: bool, wait2: bool, wait_legacy: bool) -> Self {
         Self {
+            completed_present_ids: [0; 2],
+            image_presents: vec![None; image_count].into_boxed_slice(),
             // Present ID `0` means "no associated present ID".
             next_present_id: 1,
-            image_present_ids: vec![None; image_count].into_boxed_slice(),
-            present_pending: false,
-            queue: None,
-            use_present_wait,
+            present_id2,
+            wait_legacy,
+            wait2,
         }
     }
+
+    fn queued_present(&self, image_idx: u32) -> Option<QueuedPresent> {
+        self.image_presents
+            .get(image_idx as usize)
+            .copied()
+            .flatten()
+    }
+
+    fn wait_backend(&self, id2: bool) -> Option<PresentWaitBackend> {
+        if id2 && self.wait2 {
+            Some(PresentWaitBackend::Wait2)
+        } else if self.wait_legacy {
+            // ID2 shares its ID namespace with legacy consumers.
+            Some(PresentWaitBackend::Legacy)
+        } else {
+            None
+        }
+    }
+
+    fn next_present(&mut self, id2: bool, collect_timing: bool) -> QueuedPresent {
+        let wait = self.wait_backend(id2);
+        if wait.is_none() && !collect_timing {
+            return QueuedPresent::default();
+        }
+
+        let id = self.next_present_id;
+        self.next_present_id = id.checked_add(1).expect("present id exhausted");
+
+        QueuedPresent { id, wait }
+    }
+
+    fn has_queued_image(&self) -> bool {
+        self.image_presents.iter().any(Option::is_some)
+    }
+
+    fn proves_replacement(&self, image_idx: u32, suboptimal: bool) -> bool {
+        !suboptimal && self.queued_present(image_idx).is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct QueuedPresent {
+    id: u64,
+    wait: Option<PresentWaitBackend>,
+}
+
+#[derive(Debug)]
+struct ReplacementAcquire {
+    fence: Fence,
+    generation: Option<SwapchainGeneration>,
+}
+
+#[derive(Debug, Default)]
+struct RetiredSwapchains {
+    handles: Vec<(SwapchainGeneration, SwapchainHandle)>,
+    replacement_acquires: Vec<ReplacementAcquire>,
+}
+
+impl RetiredSwapchains {
+    fn poll(&mut self, live: Option<SwapchainGeneration>) -> Result<bool, DriverError> {
+        let mut confirmed = false;
+        for idx in (0..self.replacement_acquires.len()).rev() {
+            if self.replacement_acquires[idx].fence.status()? {
+                let acquire = self.replacement_acquires.swap_remove(idx);
+                if acquire.generation.is_some() && acquire.generation == live {
+                    confirmed = true;
+                }
+            }
+        }
+
+        Ok(confirmed)
+    }
+}
+
+fn release_replaced_generations<T>(
+    retired: &mut Vec<(SwapchainGeneration, T)>,
+    replacement: SwapchainGeneration,
+) {
+    // A fence may signal after its replacement has itself been retired.
+    retired.retain(|(generation, _)| generation.0 >= replacement.0);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -542,9 +734,13 @@ impl QueueSignals {
                 Device::end_command_buffer(device, cmd_buf)?;
 
                 let fence = Fence::create(device, false)?;
-                partial_family
-                    .queue_signals
-                    .push(QueueSignal { cmd_buf, fence });
+                partial_family.queue_signals.push(QueueSignal {
+                    cmd_buf,
+                    fence,
+                    needs_idle: false,
+                    needs_submit: false,
+                    present_pending: false,
+                });
             }
 
             partial.families.push(partial_family.finish());
@@ -597,41 +793,50 @@ impl QueueSignals {
         Ok(())
     }
 
-    fn submit(
-        &mut self,
-        device: &Device,
-        queue: vk::Queue,
-        queue_family_index: u32,
-        queue_index: u32,
-    ) -> Result<(), SwapchainError> {
-        let queue_signal =
-            &mut self.families[queue_family_index as usize].queue_signals[queue_index as usize];
+    fn get_mut(&mut self, queue: QueueAddress) -> &mut QueueSignal {
+        &mut self.families[queue.family_index as usize].queue_signals[queue.queue_index as usize]
+    }
 
-        if queue_signal.fence.is_queued() {
-            queue_signal
-                .fence
-                .wait()
-                .map_err(|_| SwapchainError::DeviceLost)?
-                .reset()
-                .map_err(|_| SwapchainError::DeviceLost)?;
+    fn retire_presents(&mut self, device: &Device, wait_all: bool) -> Result<(), DriverError> {
+        for (family_idx, family) in self.families.iter_mut().enumerate() {
+            for (queue_idx, signal) in family.queue_signals.iter_mut().enumerate() {
+                if signal.needs_idle || (wait_all && signal.present_pending) {
+                    Device::with_queue(device, family_idx as u32, queue_idx as u32, |queue| {
+                        Device::queue_wait_idle(device, queue)
+                    })?;
+                }
+
+                signal.needs_idle = false;
+                signal.present_pending = false;
+            }
         }
-
-        Device::queue_submit(
-            device,
-            queue,
-            slice::from_ref(
-                &vk::SubmitInfo::default().command_buffers(slice::from_ref(&queue_signal.cmd_buf)),
-            ),
-            queue_signal.fence.handle,
-        )
-        .map_err(|_| SwapchainError::DeviceLost)?;
-
-        queue_signal.fence.mark_queued();
 
         Ok(())
     }
 
-    fn wait_for_and_reset_all(&mut self, device: &Device) -> Result<(), DriverError> {
+    fn wait_for_and_reset_all(
+        &mut self,
+        device: &Device,
+        remaining_timeout: impl Fn() -> u64,
+    ) -> Result<(), SwapchainError> {
+        for (family_idx, family) in self.families.iter_mut().enumerate() {
+            for (queue_idx, signal) in family.queue_signals.iter_mut().enumerate() {
+                if signal.needs_submit {
+                    if signal.fence.is_queued() {
+                        Self::wait_for_markers(
+                            device,
+                            slice::from_ref(&signal.fence.handle),
+                            remaining_timeout(),
+                        )?;
+                        signal.fence.reset()?;
+                    }
+                    Device::with_queue(device, family_idx as u32, queue_idx as u32, |queue| {
+                        signal.submit(device, queue)
+                    })?;
+                }
+            }
+        }
+
         let mut fences = self.families.iter().flat_map(|queue_family| {
             queue_family
                 .queue_signals
@@ -644,7 +849,7 @@ impl QueueSignals {
         };
 
         let Some(second) = fences.next() else {
-            Device::wait_for_fences(device, slice::from_ref(&first))?;
+            Self::wait_for_markers(device, slice::from_ref(&first), remaining_timeout())?;
             self.reset_all()?;
 
             return Ok(());
@@ -659,12 +864,28 @@ impl QueueSignals {
             tls.extend([first, second]);
             tls.extend(fences);
 
-            Device::wait_for_fences(device, tls)
+            Self::wait_for_markers(device, tls, remaining_timeout())
         })?;
 
         self.reset_all()?;
 
         Ok(())
+    }
+
+    fn wait_for_markers(
+        device: &Device,
+        fences: &[vk::Fence],
+        timeout: u64,
+    ) -> Result<(), SwapchainError> {
+        if timeout == u64::MAX {
+            return Ok(Device::wait_for_fences(device, fences)?);
+        }
+
+        // SAFETY: this owner keeps the submitted marker fences alive and externally synchronized.
+        unsafe { device.wait_for_fences(fences, true, timeout) }.map_err(|err| match err {
+            vk::Result::TIMEOUT => SwapchainError::Timeout,
+            err => map_swapchain_driver_error(err),
+        })
     }
 }
 
@@ -682,10 +903,32 @@ impl Drop for QueueSignals {
 struct QueueSignal {
     cmd_buf: vk::CommandBuffer,
     fence: Fence,
+    needs_idle: bool,
+    needs_submit: bool,
+    present_pending: bool,
 }
 
-#[derive(Debug)]
-struct Retired;
+impl QueueSignal {
+    fn submit(&mut self, device: &Device, queue: vk::Queue) -> Result<(), DriverError> {
+        if self.fence.is_queued() {
+            self.fence.wait()?.reset()?;
+        }
+
+        Device::queue_submit(
+            device,
+            queue,
+            slice::from_ref(
+                &vk::SubmitInfo::default().command_buffers(slice::from_ref(&self.cmd_buf)),
+            ),
+            self.fence.handle,
+        )?;
+
+        self.fence.mark_queued();
+        self.needs_submit = false;
+
+        Ok(())
+    }
+}
 
 /// Provides the ability to present rendering results to a [`Surface`].
 ///
@@ -707,47 +950,61 @@ pub struct Swapchain {
     /// _Note:_ This field is read-only.
     pub info: EffectiveSwapchainInfo,
 
-    live: SwapchainState<Live>,
+    live: SwapchainState,
     queue_signals: QueueSignals,
 
     /// Whether swapchain recreation has been requested but not completed yet.
     pub recreate_pending: bool,
 
     requested_info: SwapchainInfo,
-    retired: Vec<SwapchainState<Retired>>,
+    retired: RetiredSwapchains,
+    timing_queue_failed: bool,
 
     /// The surface which supports this swapchain.
     ///
     /// _Note:_ This field is read-only.
     pub surface: Surface,
-
-    #[cfg(feature = "checked")]
-    swapchain_id: SwapchainId,
 }
 
 impl Swapchain {
     /// Creates a [`vk::SwapchainKHR`] object.
     #[profiling::function]
     pub fn create(surface: Surface, info: impl Into<SwapchainInfo>) -> Result<Self, DriverError> {
-        let mut requested_info = info.into();
+        let requested_info = info.into();
         let queue_signals = QueueSignals::create(&surface)?;
-        let (live, info) = SwapchainState::create(&surface, &mut requested_info, None)?;
+        let (create, surface_min_image_count) =
+            SwapchainState::create_info(&surface, requested_info)
+                .map_err(Self::create_driver_error)?;
+        let (live, info) = SwapchainState::create(
+            &surface,
+            &create,
+            surface_min_image_count,
+            requested_info,
+            vk::SwapchainKHR::null(),
+            false,
+        )
+        .map_err(Self::create_driver_error)?;
         let handle = live.handle();
 
         Ok(Self {
             handle,
             info,
+            live,
             queue_signals,
             recreate_pending: false,
             requested_info,
-            retired: Vec::new(),
+            retired: RetiredSwapchains::default(),
+            timing_queue_failed: false,
             surface,
-
-            #[cfg(feature = "checked")]
-            swapchain_id: live.swapchain_id,
-
-            live,
         })
+    }
+
+    fn create_driver_error(err: SwapchainError) -> DriverError {
+        match err {
+            SwapchainError::DeviceLost => DriverError::InvalidData,
+            SwapchainError::Driver(err) => err,
+            _ => DriverError::Unsupported,
+        }
     }
 
     /// Acquires the next available swapchain image for rendering.
@@ -760,7 +1017,59 @@ impl Swapchain {
             self.recreate()?;
         }
 
-        let image = match self.live.acquire_next_image(&self.surface.device, acquired) {
+        self.acquire_next_image_same_generation(
+            self.generation(),
+            acquired,
+            self.info.acquire_timeout,
+        )
+    }
+
+    /// Acquires from the specified live generation without recreating the swapchain.
+    ///
+    /// Returns [`SwapchainError::NotReady`] if the generation is stale or recreation is pending.
+    /// Returns `NotReady` also if another acquire would exceed the surface's forward-progress
+    /// limit. `timeout` is in nanoseconds; zero polls.
+    #[profiling::function]
+    pub fn acquire_next_image_same_generation(
+        &mut self,
+        generation: SwapchainGeneration,
+        acquired: vk::Semaphore,
+        timeout: u64,
+    ) -> Result<SwapchainImage, SwapchainError> {
+        if self.handle.is_null() || self.recreate_pending || generation != self.generation() {
+            return Err(SwapchainError::NotReady);
+        }
+
+        // Vulkan guarantees forward progress only with at most S - M images already acquired.
+        let max_held = self
+            .info
+            .image_count
+            .saturating_sub(self.live.surface_min_image_count);
+        if self.live.acquired_image_count > max_held {
+            return Err(SwapchainError::NotReady);
+        }
+
+        let device = &self.surface.device;
+        let mut replacement_fence = None;
+        if self.live.acquired_image_count == 0 {
+            self.live.replacement_confirmed |= self.retired.poll(Some(generation))?;
+            if !self.retired.handles.is_empty()
+                && !self.live.replacement_confirmed
+                && self.live.retirement.has_queued_image()
+            {
+                // Follow the Khronos swapchain recreation sample: reclaim old WSI resources
+                // after a signaled reacquire of a previously presented replacement image.
+                // Do not add work to the paired second acquire or wait for this fence here.
+                replacement_fence = Some(Fence::create(device, false)?);
+            }
+        }
+        let fence = replacement_fence
+            .as_ref()
+            .map_or(vk::Fence::null(), |fence| fence.handle);
+        let image = match self
+            .live
+            .acquire_next_image(device, acquired, fence, timeout)
+        {
             Ok(acquired) => acquired,
             Err(AcquireImageError::OutOfDate) => {
                 self.recreate_pending = true;
@@ -777,6 +1086,22 @@ impl Swapchain {
             Err(AcquireImageError::Swapchain(err)) => return Err(err),
         };
 
+        if let Some(mut fence) = replacement_fence {
+            fence.mark_queued();
+            let generation = self
+                .live
+                .retirement
+                .proves_replacement(image.index, image.suboptimal)
+                .then_some(generation);
+            self.retired
+                .replacement_acquires
+                .push(ReplacementAcquire { fence, generation });
+        }
+        if self.live.replacement_confirmed && !image.suboptimal {
+            // An invalidated swapchain may drop its pending presents. Confirm that WSI still
+            // accepts acquisitions on this replacement before acting on its completion.
+            release_replaced_generations(&mut self.retired.handles, generation);
+        }
         self.recreate_pending = image.suboptimal;
 
         Ok(image)
@@ -792,84 +1117,54 @@ impl Swapchain {
         min_image_count.min(surface.max_image_count)
     }
 
-    fn destroy_retired(&mut self) -> Result<(), SwapchainError> {
-        let idx = 0;
-        let mut res = None;
-
-        while idx < self.retired.len() {
-            if let Err(err) = self
-                .retired
-                .swap_remove(idx)
-                .destroy_when_idle(&self.surface.device)
-                && !matches!(res, Some(SwapchainError::Driver(DriverError::Unsupported)))
-                && res
-                    .replace(err)
-                    .map(|old| old.different(err))
-                    .unwrap_or_default()
-            {
-                warn!("unsupported multi-error: {err:?}");
-
-                res = Some(SwapchainError::Driver(DriverError::Unsupported))
-            }
-        }
-
-        res.map(Result::Err).unwrap_or(Ok(()))
+    /// Identifies the current swapchain allocation, even if Vulkan recycles a native handle.
+    pub fn generation(&self) -> SwapchainGeneration {
+        self.live.generation
     }
 
-    fn destroy_retired_on_drop(&mut self) {
-        for retired in &mut self.retired {
-            if let Err(err) =
-                retired.wait_until_retired(&self.surface.device, retired.present_timeout)
-            {
-                // Drop is best-effort shutdown. Preserve normal retryable semantics outside Drop,
-                // but do not silently lose retired Vulkan handles when the public owner is going away.
-                warn!("unable to wait for retired swapchain presents: {err:?}");
-            }
-
-            retired.handle.destroy();
-        }
-
-        self.retired.clear();
+    /// Whether one more image can be acquired while holding one without exceeding the surface's
+    /// forward-progress limit. This does not indicate whether an image is immediately available.
+    pub fn can_acquire_second_image(&self) -> bool {
+        self.info.image_count > self.live.surface_min_image_count
     }
 
-    fn map_present_error(err: vk::Result) -> PresentError {
+    fn map_present_failure(err: vk::Result) -> PresentFailure {
         match err {
             vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => {
                 debug!("unable to present: {}", err);
 
-                PresentError::FullScreenExclusiveModeLost
+                PresentFailure::FullScreenExclusiveModeLost
             }
-            vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR => {
+            vk::Result::ERROR_OUT_OF_DATE_KHR => {
                 debug!("unable to present: {}", err);
 
-                PresentError::OutOfDate
+                PresentFailure::OutOfDate
+            }
+            wsi::TIMING_QUEUE_FULL => {
+                warn!("present timing queue full; recreating without timing");
+
+                PresentFailure::OutOfDate
             }
             vk::Result::ERROR_DEVICE_LOST => {
                 info!("device lost");
 
-                PresentError::DeviceLost
+                PresentFailure::DeviceLost
             }
             vk::Result::ERROR_SURFACE_LOST_KHR => {
                 info!("surface lost");
 
-                PresentError::SurfaceLost
+                PresentFailure::SurfaceLost
+            }
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
+                warn!("unable to present: {err}");
+
+                PresentFailure::Driver(DriverError::OutOfMemory)
             }
             err => {
                 warn!("unable to present: {err}");
 
-                PresentError::DeviceLost
+                PresentFailure::Driver(DriverError::Unsupported)
             }
-        }
-    }
-
-    fn present_failure_from_present_error(err: PresentError) -> PresentFailure {
-        match err {
-            PresentError::DeviceLost => PresentFailure::DeviceLost,
-            PresentError::FullScreenExclusiveModeLost => {
-                PresentFailure::FullScreenExclusiveModeLost
-            }
-            PresentError::OutOfDate => PresentFailure::OutOfDate,
-            PresentError::SurfaceLost => PresentFailure::SurfaceLost,
         }
     }
 
@@ -880,60 +1175,96 @@ impl Swapchain {
             SwapchainError::FullScreenExclusiveModeLost => {
                 PresentFailure::FullScreenExclusiveModeLost
             }
-            SwapchainError::NotReady | SwapchainError::Timeout => {
-                // TODO: Better errors
-                PresentFailure::Driver(DriverError::Unsupported)
-            }
+            SwapchainError::NotReady => PresentFailure::OutOfDate,
+            SwapchainError::Timeout => PresentFailure::Driver(DriverError::Unsupported),
             SwapchainError::SurfaceLost => PresentFailure::SurfaceLost,
         }
     }
 
-    fn present_failure_requires_recreate(err: PresentFailure) -> bool {
-        matches!(
-            err,
-            PresentFailure::FullScreenExclusiveModeLost | PresentFailure::OutOfDate,
-        )
-    }
-
-    fn present_result(
-        result: vk::Result,
-        aggregate_suboptimal: bool,
-        fallback_error: Option<PresentError>,
-    ) -> PresentResult {
+    fn present_result(result: vk::Result) -> Option<PresentResult> {
         match result {
-            vk::Result::SUCCESS if aggregate_suboptimal => PresentResult::QueuedSuboptimal,
-            vk::Result::SUCCESS => PresentResult::QueuedOptimal,
-            vk::Result::SUBOPTIMAL_KHR => PresentResult::QueuedSuboptimal,
-            vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => {
-                PresentResult::NotQueued(PresentError::FullScreenExclusiveModeLost)
+            vk::Result::SUCCESS => Some(PresentResult::QueuedOptimal),
+            vk::Result::SUBOPTIMAL_KHR => Some(PresentResult::QueuedSuboptimal),
+            vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => Some(
+                PresentResult::NotQueued(PresentError::FullScreenExclusiveModeLost),
+            ),
+            vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                Some(PresentResult::NotQueued(PresentError::OutOfDate))
             }
-            vk::Result::ERROR_OUT_OF_DATE_KHR => PresentResult::NotQueued(PresentError::OutOfDate),
             vk::Result::ERROR_SURFACE_LOST_KHR => {
-                PresentResult::NotQueued(PresentError::SurfaceLost)
+                Some(PresentResult::NotQueued(PresentError::SurfaceLost))
             }
-            vk::Result::ERROR_DEVICE_LOST => PresentResult::NotQueued(PresentError::DeviceLost),
-            _ => PresentResult::NotQueued(fallback_error.unwrap_or(PresentError::DeviceLost)),
+            vk::Result::ERROR_DEVICE_LOST => {
+                Some(PresentResult::NotQueued(PresentError::DeviceLost))
+            }
+            _ => None,
         }
-    }
-
-    fn present_result_requires_recreate(result: PresentResult) -> bool {
-        matches!(
-            result,
-            PresentResult::QueuedSuboptimal
-                | PresentResult::NotQueued(
-                    PresentError::FullScreenExclusiveModeLost | PresentError::OutOfDate,
-                )
-        )
     }
 
     /// Presents images previously acquired from their [`Swapchain`] instances.
     ///
-    /// Panics with the same safety as [`Device::with_queue`].
+    /// A failed present consumes the supplied image and requests recreation if its swapchain
+    /// cannot safely acquire it again.
+    ///
     #[profiling::function]
     pub fn queue_present<'a>(
         queue_family_index: u32,
         queue_index: u32,
         present_info: impl IntoIterator<Item = PresentInfo<'a>>,
+    ) -> Result<PresentBatch, PresentBatchError> {
+        Self::queue_present_impl(
+            queue_family_index,
+            queue_index,
+            present_info,
+            false,
+            PresentOptions::default(),
+        )
+    }
+
+    /// Presents one acquired image without waiting on prior presentation retirement.
+    ///
+    /// The caller's submitted work must wait for the image acquisition and signal the supplied
+    /// present semaphores. The queue marker used for swapchain retirement is submitted later when
+    /// needed. The Vulkan queue-present call may still block in the driver.
+    ///
+    #[profiling::function]
+    pub fn queue_present_tracked(
+        queue_family_index: u32,
+        queue_index: u32,
+        present_info: PresentInfo<'_>,
+    ) -> Result<PresentBatch, PresentBatchError> {
+        Self::queue_present_with_options(
+            queue_family_index,
+            queue_index,
+            present_info,
+            PresentOptions::default(),
+        )
+    }
+
+    /// Presents one acquired image with the same retirement as [`Self::queue_present_tracked`].
+    ///
+    /// Optional settings only apply when the live swapchain and device can honor them.
+    pub fn queue_present_with_options(
+        queue_family_index: u32,
+        queue_index: u32,
+        present_info: PresentInfo<'_>,
+        options: PresentOptions,
+    ) -> Result<PresentBatch, PresentBatchError> {
+        Self::queue_present_impl(
+            queue_family_index,
+            queue_index,
+            [present_info],
+            true,
+            options,
+        )
+    }
+
+    fn queue_present_impl<'a>(
+        queue_family_index: u32,
+        queue_index: u32,
+        present_info: impl IntoIterator<Item = PresentInfo<'a>>,
+        defer_retirement: bool,
+        options: PresentOptions,
     ) -> Result<PresentBatch, PresentBatchError> {
         let mut present_info = present_info.into_iter().collect::<Vec<_>>();
         let Some(first) = present_info.first() else {
@@ -946,51 +1277,87 @@ impl Swapchain {
             queue_index,
         };
 
-        for info in &mut present_info {
+        let preflight = present_info.iter_mut().try_for_each(|info| {
             if !Device::is_same(&device, &info.swapchain.surface.device) {
                 warn!("unable to present swapchains from different devices in one batch");
 
-                return Err(PresentBatchError::new(
-                    PresentFailure::Driver(DriverError::InvalidData),
-                    present_count,
-                ));
+                return Err(PresentFailure::Driver(DriverError::InvalidData));
             }
 
-            info.swapchain
-                .validate_present_info(&info.image, queue_family_index, queue_index);
-            info.swapchain
-                .live
-                .wait_for_present_idx(
-                    &device,
-                    info.image.index,
-                    info.swapchain.info.present_timeout,
-                )
-                .map_err(|err| {
-                    PresentBatchError::new(
-                        Self::present_failure_from_swapchain_error(err),
-                        present_count,
+            info.swapchain.validate_present_info(&info.image, queue)?;
+            if !defer_retirement {
+                info.swapchain
+                    .live
+                    .wait_for_present_idx(
+                        &device,
+                        info.image.index,
+                        info.swapchain.info.present_timeout,
                     )
-                })?;
+                    .map_err(Self::present_failure_from_swapchain_error)?;
+            }
+
+            Ok(())
+        });
+
+        if let Err(failure) = preflight {
+            for PresentInfo {
+                image, swapchain, ..
+            } in present_info
+            {
+                // The image may own views used by a submission even though no WSI call was made.
+                if swapchain.handle.is_null()
+                    || image.generation() != swapchain.generation()
+                    || !matches!(swapchain.live.images.get(image.index as usize), Some(None))
+                {
+                    continue;
+                }
+
+                swapchain.live.return_image(image);
+                swapchain.request_recreate();
+            }
+
+            return Err(PresentBatchError::new(failure, present_count));
         }
 
+        let timing = if let [info] = present_info.as_mut_slice() {
+            info.swapchain.prepare_present_timing(options)
+        } else {
+            None
+        };
+        let markers = if let [info] = present_info.as_mut_slice() {
+            info.swapchain
+                .live
+                .low_latency
+                .as_mut()
+                .and_then(|latency| latency.markers(options))
+        } else {
+            None
+        };
+        let collect_timing = timing.is_some_and(|info| !info.present_stage_queries.is_empty());
+        // Vulkan requires the ID2 creation flag on every swapchain in the batch, including
+        // entries with a zero ID. Keep legacy IDs usable for a mixed-surface batch.
+        let batch_supports_id2 = present_info
+            .iter()
+            .all(|info| info.swapchain.live.retirement.present_id2);
         let mut image_indices = Vec::with_capacity(present_info.len());
-        let mut present_ids = Vec::with_capacity(present_info.len());
+        let mut presents = SmallVec::<[QueuedPresent; 1]>::with_capacity(present_info.len());
+        let mut present_ids = SmallVec::<[u64; 1]>::with_capacity(present_info.len());
+        let mut present_ids2 = SmallVec::<[u64; 1]>::with_capacity(present_info.len());
         let mut results = vec![vk::Result::ERROR_UNKNOWN; present_info.len()];
         let mut swapchains = Vec::with_capacity(present_info.len());
         let mut wait_semaphores = Vec::new();
 
         for info in &mut present_info {
-            let image_idx = info.image.index as usize;
+            let retirement = &mut info.swapchain.live.retirement;
+            let use_id2 = batch_supports_id2 && (retirement.wait2 || collect_timing);
+            let present = retirement.next_present(use_id2, collect_timing);
 
             image_indices.push(info.image.index);
             swapchains.push(info.swapchain.live.handle());
             wait_semaphores.extend_from_slice(info.wait_semaphores);
-            present_ids.push(
-                info.swapchain
-                    .live
-                    .next_present_id(image_idx)
-                    .unwrap_or_default(),
-            );
+            present_ids.push(if use_id2 { 0 } else { present.id });
+            present_ids2.push(if use_id2 { present.id } else { 0 });
+            presents.push(present);
         }
 
         let mut vk_present_info = vk::PresentInfoKHR::default()
@@ -1005,102 +1372,241 @@ impl Swapchain {
             vk_present_info = vk_present_info.push_next(&mut present_id_info);
         }
 
-        let present =
-            Device::with_queue(&device, queue_family_index, queue_index, |queue| unsafe {
-                Device::expect_vk_khr_swapchain(&device)
-                    .queue_present(queue, &vk_present_info)
-                    .map_err(Self::map_present_error)
-            });
-        let present_error = present.err();
-        let aggregate_suboptimal = matches!(present, Ok(true));
-        let present_results = results
+        let mut id2 = raw::PresentId2KHR {
+            swapchain_count: present_count as u32,
+            present_ids: present_ids2.as_ptr(),
+            ..Default::default()
+        };
+        if present_ids2.iter().any(|present_id| *present_id != 0) {
+            wsi::push_next!(vk_present_info, id2);
+        }
+
+        let mut timings = raw::PresentTimingsInfoEXT {
+            swapchain_count: 1,
+            timing_infos: timing.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            ..Default::default()
+        };
+        if timing.is_some() {
+            wsi::push_next!(vk_present_info, timings);
+        }
+
+        let mut meter = raw::SetPresentConfigNV {
+            num_frames_per_batch: options
+                .meter_frames
+                .filter(|count| (1..=8).contains(count))
+                .unwrap_or_default(),
+            present_config_feedback: u32::MAX,
+            ..Default::default()
+        };
+        let metered = device.physical.vk_nv_present_metering && meter.num_frames_per_batch != 0;
+        if metered {
+            wsi::push_next!(vk_present_info, meter);
+        }
+
+        let present = Device::with_queue(&device, queue_family_index, queue_index, |queue| {
+            if let Some(markers) = markers {
+                markers.start(&device, swapchains[0]);
+            }
+
+            let result = unsafe {
+                Device::expect_vk_khr_swapchain(&device).queue_present(queue, &vk_present_info)
+            };
+
+            if let Some(markers) = markers {
+                markers.end(&device, swapchains[0]);
+            }
+
+            result
+        });
+        if metered && meter.present_config_feedback != u32::MAX {
+            // The provisional spec defines no values for presentConfigFeedback.
+            trace!(
+                "present metering feedback: {}",
+                meter.present_config_feedback
+            );
+        }
+
+        let timing_queue_full = present == Err(wsi::TIMING_QUEUE_FULL);
+        let mut failure = present.err().map(Self::map_present_failure);
+        // An engine rejection still enqueues the semaphore waits. OOM leaves them untouched.
+        let enqueued_waits = present.is_ok()
+            || matches!(
+                present,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR
+                    | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+                    | vk::Result::ERROR_SURFACE_LOST_KHR
+                    | wsi::TIMING_QUEUE_FULL)
+            );
+        let aggregate_result = match present {
+            Ok(false) => Some(PresentResult::QueuedOptimal),
+            Ok(true) => Some(PresentResult::QueuedSuboptimal),
+            Err(err) => Self::present_result(err),
+        };
+        let present_results: Box<[_]> = results
             .iter()
-            .map(|result| Self::present_result(*result, aggregate_suboptimal, present_error))
-            .collect::<Box<_>>();
-
-        let present_failure = present_error.map(Self::present_failure_from_present_error);
-        let recreate_batch = present_failure.is_some_and(Self::present_failure_requires_recreate);
-
-        for (idx, info) in present_info.iter_mut().enumerate() {
-            if recreate_batch || Self::present_result_requires_recreate(present_results[idx]) {
-                info.swapchain.recreate_pending = true;
-            }
-
-            if !present_results[idx].queued() {
-                info.swapchain
-                    .live
-                    .clear_present_id(info.image.index as usize);
-            }
-        }
-
-        for (idx, info) in present_info.iter_mut().enumerate() {
-            if !present_results[idx].queued() {
-                continue;
-            }
-
-            let image = unsafe { info.image.to_detached() };
-            info.swapchain.live.mark_present_queued(image, queue);
-        }
-
-        let signal = Device::with_queue(&device, queue_family_index, queue_index, |queue| {
-            for (idx, info) in present_info.iter_mut().enumerate() {
-                if !present_results[idx].queued() {
-                    continue;
+            .map(|&result| {
+                let result = Self::present_result(result);
+                if present_count == 1 {
+                    // For one swapchain the call itself gives the WSI result, even when the
+                    // implementation leaves pResults untouched on failure.
+                    return aggregate_result;
                 }
 
-                info.swapchain.queue_signals.submit(
-                    &device,
-                    queue,
-                    queue_family_index,
-                    queue_index,
-                )?;
+                result.or(aggregate_result.filter(|result| result.queued()))
+            })
+            .collect();
+
+        for (
+            idx,
+            PresentInfo {
+                image, swapchain, ..
+            },
+        ) in present_info.into_iter().enumerate()
+        {
+            let result = present_results[idx];
+            let queued = result.is_some_and(PresentResult::queued);
+            if timing_queue_full {
+                // Rejections still own the waits. Disable timing on the replacement rather than
+                // retrying this request with binary semaphores already passed to Vulkan.
+                swapchain.timing_queue_failed = true;
+                swapchain.live.timing = None;
             }
 
-            Ok::<_, SwapchainError>(())
-        });
+            if result != Some(PresentResult::QueuedOptimal) {
+                swapchain.request_recreate();
+            }
 
-        if let Err(err) = signal {
-            return Err(PresentBatchError::with_results(
-                Self::present_failure_from_swapchain_error(err),
-                &present_results,
-            ));
+            if !queued && failure.is_none() {
+                failure = Some(Self::map_present_failure(results[idx]));
+            }
+
+            let image_idx = image.index;
+            // Returning the image keeps its cached views alive after a failed present. It will
+            // only be acquired again if WSI accepted it; failure forces recreation first.
+            swapchain.live.return_image(image);
+            if queued {
+                swapchain.live.mark_present_queued(image_idx, presents[idx]);
+                if collect_timing && let Some(timing) = &mut swapchain.live.timing {
+                    timing.mark_present_queued();
+                }
+
+                if let Some(latency) = &mut swapchain.live.low_latency {
+                    latency.mark_present_queued();
+                }
+            }
+
+            if enqueued_waits || queued {
+                let wait_without_id =
+                    presents[idx].wait.is_none() && swapchain.supports_present_wait();
+                swapchain.live.has_present_operations = true;
+                let signal = swapchain.queue_signals.get_mut(queue);
+                // A rejected present has no ID to wait on, but may still own the semaphore wait.
+                signal.needs_idle |= !queued || wait_without_id;
+                signal.needs_submit = true;
+                signal.present_pending = true;
+
+                if queued
+                    && !defer_retirement
+                    && let Err(err) =
+                        Device::with_queue(&device, queue_family_index, queue_index, |handle| {
+                            signal.submit(&device, handle)
+                        })
+                {
+                    failure.get_or_insert_with(|| {
+                        Self::present_failure_from_swapchain_error(err.into())
+                    });
+                }
+            }
         }
 
-        if let Some(err) = present_error {
-            return Err(PresentBatchError::with_results(
-                Self::present_failure_from_present_error(err),
-                &present_results,
-            ));
+        if let Some(source) = failure {
+            Err(PresentBatchError {
+                results: present_results,
+                source,
+            })
+        } else {
+            Ok(PresentBatch::new(
+                present_results
+                    .iter()
+                    .map(|result| result.expect("missing result for successful present"))
+                    .collect(),
+            ))
         }
-
-        Ok(PresentBatch::new(present_results))
     }
 
     /// Recreates the swapchain using the currently requested configuration.
+    ///
+    /// Finish GPU use of the old images and synchronize any remaining acquires before calling
+    /// this method.
     #[profiling::function]
     pub fn recreate(&mut self) -> Result<(), SwapchainError> {
+        self.recreate_with_present_timeout(self.info.present_timeout)
+    }
+
+    /// Recreates the swapchain with the same preconditions as [`Self::recreate`], using
+    /// `timeout` nanoseconds for its queue marker waits. The driver may spend additional time
+    /// creating the swapchain. Retired generations are retained until a replacement completes
+    /// a present, so recreation does not wait for the compositor to display the old generation.
+    pub fn recreate_with_present_timeout(&mut self, timeout: u64) -> Result<(), SwapchainError> {
+        self.recreate_pending = true;
+        let started = (timeout != 0 && timeout != u64::MAX).then(Instant::now);
+        let remaining_timeout = || match started {
+            Some(started) => Duration::from_nanos(timeout)
+                .saturating_sub(started.elapsed())
+                .as_nanos() as u64,
+            None => timeout,
+        };
+        let (create, surface_min_image_count) =
+            SwapchainState::create_info(&self.surface, self.requested_info)?;
+
         self.queue_signals
-            .wait_for_and_reset_all(&self.surface.device)?;
-        self.destroy_retired()?;
+            .wait_for_and_reset_all(&self.surface.device, remaining_timeout)?;
+        self.retired.poll(None)?;
+        if let Some(latency) = &mut self.live.low_latency {
+            latency.wait_pending(remaining_timeout())?;
+        }
 
-        let (new_live, info) = SwapchainState::create(
+        // Creating a replacement retires its old swapchain even on failure. Do not expose the
+        // old handle to acquiring, present-wait, or another creation attempt.
+        let old_swapchain = std::mem::take(&mut self.handle);
+        self.live.images.fill_with(|| None);
+        let replacement = SwapchainState::create(
             &self.surface,
-            &mut self.requested_info,
-            Some(self.live.handle()),
-        )?;
-        let old_live = replace(&mut self.live, new_live);
+            &create,
+            surface_min_image_count,
+            self.requested_info,
+            old_swapchain,
+            self.timing_queue_failed,
+        );
+        if !old_swapchain.is_null() && self.live.has_present_operations {
+            let handle = self.live.handle.take();
+            self.retired.handles.push((self.live.generation, handle));
+        }
+        // A swapchain which never submitted to WSI can be destroyed immediately.
+        let (live, info) = replacement.inspect_err(|_| self.live.handle.destroy())?;
+        self.live = live;
 
-        self.retired.push(old_live.into_retired());
         self.handle = self.live.handle();
         self.info = info;
         self.recreate_pending = false;
 
-        #[cfg(feature = "checked")]
-        {
-            self.swapchain_id = self.live.swapchain_id;
-        }
-
         Ok(())
+    }
+
+    /// Whether a retired generation of this swapchain still retains WSI resources.
+    ///
+    /// After retiring the generation and completing application submissions that use its images,
+    /// keep its present semaphores alive until this returns `false`.
+    pub fn retains_retired_generation(&self, generation: SwapchainGeneration) -> bool {
+        self.retired
+            .handles
+            .iter()
+            .any(|(retired, _)| *retired == generation)
+    }
+
+    /// Requests recreation before the next ordinary acquisition.
+    pub fn request_recreate(&mut self) {
+        self.recreate_pending = true;
     }
 
     /// Updates the requested information which controls this swapchain.
@@ -1115,24 +1621,147 @@ impl Swapchain {
             || self.requested_info.clipped != info.clipped
             || self.requested_info.image_array_layers != info.image_array_layers
             || self.requested_info.image_sharing_mode != info.image_sharing_mode
+            || self.requested_info.low_latency != info.low_latency
             || self.requested_info.min_image_count != info.min_image_count
             || self.requested_info.pre_transform != info.pre_transform
             || self.requested_info.present_mode != info.present_mode
+            || self.requested_info.present_timing != info.present_timing
             || self.requested_info.composite_alpha != info.composite_alpha
             || self.requested_info.surface != info.surface
             || self.requested_info.width != info.width;
 
+        if self.requested_info.present_timing != info.present_timing
+            || self.requested_info.present_mode != info.present_mode
+        {
+            self.timing_queue_failed = false;
+        }
         self.requested_info = info;
         self.info.acquire_timeout = info.acquire_timeout;
         self.info.present_timeout = info.present_timeout;
-        self.live.acquire_timeout = info.acquire_timeout;
-        self.live.present_timeout = info.present_timeout;
 
         trace!("requested info: {:?}", self.requested_info);
 
         if recreate {
             self.recreate_pending = true;
         }
+    }
+
+    /// The latest accepted present ID associated with this image index, if a wait or timing query
+    /// needed an ID. Read it directly after the image is accepted to retain that specific present.
+    pub fn queued_present_id(&self, image_idx: u32) -> Option<PresentId> {
+        if self.handle.is_null() {
+            return None;
+        }
+
+        let QueuedPresent { id, wait } = self.live.retirement.queued_present(image_idx)?;
+        if id == 0 {
+            return None;
+        }
+
+        Some(PresentId {
+            generation: self.generation(),
+            id,
+            wait,
+        })
+    }
+
+    /// Whether this swapchain assigns IDs and supports waiting on them.
+    pub fn supports_present_wait(&self) -> bool {
+        !self.handle.is_null() && self.live.retirement.wait_backend(true).is_some()
+    }
+
+    /// Whether absolute target times can be used on the live swapchain.
+    pub fn presentation_timing_supported(&self) -> bool {
+        !self.handle.is_null()
+            && self
+                .live
+                .timing
+                .as_ref()
+                .is_some_and(PresentationTiming::usable)
+    }
+
+    fn prepare_present_timing(
+        &mut self,
+        options: PresentOptions,
+    ) -> Option<raw::PresentTimingInfoEXT> {
+        let timing = self.live.timing.as_mut()?;
+        match timing.prepare(
+            &self.surface.device,
+            self.handle,
+            self.live.generation,
+            options,
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                warn!("unable to prepare present timing: {err}");
+                self.live.timing = None;
+
+                None
+            }
+        }
+    }
+
+    /// Drains available timing feedback for this generation without waiting for presents.
+    ///
+    /// Feedback is bounded. When the presentation engine is slow to report, new presents can
+    /// omit feedback; if the application is slow to read it, the oldest buffered samples can
+    /// be dropped. Call with `PresentOptions::collect_timing` and no target to prime timing.
+    pub fn past_presentation_timing(&mut self) -> Result<Vec<PresentTimingSample>, SwapchainError> {
+        if self.handle.is_null() {
+            return Ok(Vec::new());
+        }
+
+        let Some(timing) = &mut self.live.timing else {
+            return Ok(Vec::new());
+        };
+        match timing.drain(&self.surface.device, self.handle, self.live.generation) {
+            Ok(samples) => Ok(samples),
+            Err(err @ (vk::Result::ERROR_DEVICE_LOST | vk::Result::ERROR_SURFACE_LOST_KHR)) => {
+                Err(map_swapchain_driver_error(err))
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.request_recreate();
+
+                Ok(Vec::new())
+            }
+            Err(err) => {
+                warn!("unable to read present timing: {err}");
+                self.live.timing = None;
+
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Reads the presentation engine's current refresh period and mode, when known.
+    pub fn presentation_refresh_interval(
+        &self,
+    ) -> Result<Option<PresentationRefresh>, SwapchainError> {
+        let Some(timing) = self.live.timing.as_ref().filter(|_| !self.handle.is_null()) else {
+            return Ok(None);
+        };
+
+        match timing.refresh(&self.surface.device, self.handle) {
+            Ok(refresh) => Ok(refresh),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
+            Err(err) => Err(map_swapchain_driver_error(err)),
+        }
+    }
+
+    /// Sleeps before the next application-rendered frame when NVIDIA low latency is enabled.
+    ///
+    /// The timeline wait uses `timeout_ns`. A timeout leaves the signal pending and lets the
+    /// caller continue; later calls reuse the pending signal until it has completed.
+    pub fn latency_sleep(&mut self, timeout_ns: u64) -> Result<LatencySleepStatus, SwapchainError> {
+        if self.handle.is_null() || self.recreate_pending {
+            return Ok(LatencySleepStatus::Skipped);
+        }
+
+        if let Some(latency) = &mut self.live.low_latency {
+            return latency.sleep(self.handle, timeout_ns);
+        }
+
+        Ok(LatencySleepStatus::Skipped)
     }
 
     fn supported_surface_usage(
@@ -1179,33 +1808,59 @@ impl Swapchain {
     fn validate_present_info(
         &self,
         image: &SwapchainImage,
-        queue_family_index: u32,
-        queue_index: u32,
-    ) {
-        #[cfg(not(feature = "checked"))]
-        let _ = (image, queue_family_index, queue_index);
-
-        #[cfg(feature = "checked")]
-        {
-            assert!(
-                image.index < self.live.images.len() as u32,
-                "swapchain image index out of bounds"
-            );
-            assert!(
-                image.swapchain_id == self.swapchain_id,
-                "swapchain image belongs to a different swapchain"
-            );
+        queue: QueueAddress,
+    ) -> Result<(), PresentFailure> {
+        if self.handle.is_null() {
+            return Err(PresentFailure::OutOfDate);
         }
 
-        #[cfg(feature = "checked")]
-        assert!(
-            self.queue_signals
-                .families
-                .get(queue_family_index as usize)
-                .and_then(|queue_family| queue_family.queue_signals.get(queue_index as usize))
-                .is_some(),
-            "unsupported queue index"
-        );
+        let acquired = self.live.images.get(image.index as usize);
+        if image.generation() != self.generation() || !matches!(acquired, Some(None)) {
+            return Err(PresentFailure::Driver(DriverError::InvalidData));
+        }
+
+        if !self
+            .queue_signals
+            .families
+            .get(queue.family_index as usize)
+            .is_some_and(|family| (queue.queue_index as usize) < family.queue_signals.len())
+        {
+            return Err(PresentFailure::Driver(DriverError::InvalidData));
+        }
+
+        Ok(())
+    }
+
+    /// Waits on the specific accepted presentation; `timeout` is in nanoseconds and zero polls.
+    ///
+    /// The ID can be retained across image reuse. Waiting on an ID from a different generation
+    /// returns [`PresentWaitStatus::OutOfDate`] without calling Vulkan. Timing-only IDs cannot
+    /// be waited on.
+    pub fn wait_for_present(
+        &mut self,
+        present_id: PresentId,
+        timeout: u64,
+    ) -> Result<PresentWaitStatus, SwapchainError> {
+        if self.handle.is_null() || present_id.generation != self.generation() {
+            return Ok(PresentWaitStatus::OutOfDate);
+        }
+
+        let Some(backend) = present_id.wait else {
+            return Err(DriverError::Unsupported.into());
+        };
+        match self
+            .live
+            .wait_for_present_id(&self.surface.device, backend, present_id.id, timeout)
+        {
+            Ok(()) => Ok(PresentWaitStatus::Complete),
+            Err(SwapchainError::NotReady | SwapchainError::FullScreenExclusiveModeLost) => {
+                self.recreate_pending = true;
+
+                Ok(PresentWaitStatus::OutOfDate)
+            }
+            Err(SwapchainError::Timeout) => Ok(PresentWaitStatus::Timeout),
+            Err(err) => Err(err),
+        }
     }
 
     /// Waits for a previously queued present on `image_idx` from the live swapchain to complete.
@@ -1222,8 +1877,81 @@ impl Swapchain {
         image_idx: u32,
         timeout: u64,
     ) -> Result<(), SwapchainError> {
+        if self.handle.is_null() {
+            return Err(SwapchainError::NotReady);
+        }
+
         self.live
             .wait_for_present_idx(&self.surface.device, image_idx, timeout)
+    }
+
+    /// Waits for all queue markers and, where possible, outstanding presents on the live swapchain.
+    ///
+    /// When presentation completion is unavailable (for example, on an invalidated swapchain),
+    /// queue idle is a best-effort shutdown fallback. It does not prove that the presentation
+    /// engine released its resources. For pacing, wait on an individual [`PresentId`] instead.
+    pub fn wait_for_pending_presents(&mut self) -> Result<(), SwapchainError> {
+        self.wait_for_pending_presents_with_timeout(self.info.present_timeout, false)
+    }
+
+    /// Drains queue work before destroying the swapchain.
+    ///
+    /// The presentation engine can defer the last image indefinitely for an occluded window.
+    /// Bound the wait for present IDs; on timeout, wait for queue idle instead. Queue idle alone
+    /// does not establish scanout completion.
+    pub fn drain_for_shutdown(&mut self) -> Result<(), SwapchainError> {
+        self.wait_for_pending_presents_with_timeout(
+            self.info.present_timeout.min(SHUTDOWN_PRESENT_TIMEOUT_NS),
+            true,
+        )
+    }
+
+    fn wait_for_pending_presents_with_timeout(
+        &mut self,
+        timeout: u64,
+        shutting_down: bool,
+    ) -> Result<(), SwapchainError> {
+        self.queue_signals
+            .wait_for_and_reset_all(&self.surface.device, || u64::MAX)?;
+        self.retired.poll(None)?;
+
+        let can_wait = self.supports_present_wait();
+        let mut wait_all = !can_wait || !self.retired.handles.is_empty();
+        if can_wait
+            && self
+                .queue_signals
+                .families
+                .iter()
+                .flat_map(|family| family.queue_signals.iter())
+                .any(|signal| signal.present_pending)
+        {
+            match self
+                .live
+                .wait_for_all_presents(&self.surface.device, timeout)
+            {
+                Ok(()) => {}
+                Err(
+                    SwapchainError::NotReady
+                    | SwapchainError::FullScreenExclusiveModeLost
+                    | SwapchainError::SurfaceLost,
+                ) => {
+                    // This generation can no longer be paced with present IDs. Preserve the
+                    // acquire guard if the caller invokes this wait outside recreation.
+                    self.recreate_pending = true;
+                    wait_all = true;
+                }
+                Err(SwapchainError::Timeout) if shutting_down => {
+                    debug!("final present wait timed out; waiting for present queues to idle");
+                    wait_all = true;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        self.queue_signals
+            .retire_presents(&self.surface.device, wait_all)?;
+
+        Ok(())
     }
 }
 
@@ -1234,26 +1962,22 @@ impl Drop for Swapchain {
             return;
         }
 
-        if let Err(err) = self
-            .queue_signals
-            .wait_for_and_reset_all(&self.surface.device)
-        {
-            warn!("unable to wait for swapchain signals: {err}");
-        }
-
-        self.destroy_retired_on_drop();
-
-        if let Err(err) = self
-            .live
-            .wait_for_all_presents(&self.surface.device, self.info.present_timeout)
-        {
+        if let Err(err) = self.drain_for_shutdown() {
             // Drop is best-effort shutdown. At this point there is no recoverable path for the
             // public owner, so log the failed wait and still release the Vulkan handle.
             warn!("unable to wait for live swapchain presents: {err:?}");
+            let _ = self
+                .queue_signals
+                .retire_presents(&self.surface.device, true);
         }
 
-        // Destroy handles explicitly while queue signals are still alive; their field drop order is
-        // otherwise independent of the present-retirement fallback queues recorded by the states.
+        // With no further replacement or swapchain-maintenance present fences, there is no
+        // portable WSI completion check for outstanding retired swapchains at shutdown.
+        // These fences only drain outstanding acquire signals.
+        self.retired.replacement_acquires.clear();
+        self.live.low_latency = None;
+        self.live.images.fill_with(|| None);
+        self.retired.handles.clear();
         self.live.handle.destroy();
         self.handle = vk::SwapchainKHR::null();
     }
@@ -1287,37 +2011,6 @@ pub enum SwapchainError {
 
     /// No image was acquired before the configured acquire timeout elapsed.
     Timeout,
-}
-
-impl SwapchainError {
-    fn different(self, other: Self) -> bool {
-        !self.matches(other)
-    }
-
-    fn matches(self, other: Self) -> bool {
-        use SwapchainError::*;
-
-        matches!(
-            (self, other),
-            (DeviceLost, DeviceLost)
-                | (
-                    Driver(DriverError::InvalidData),
-                    Driver(DriverError::InvalidData)
-                )
-                | (
-                    Driver(DriverError::OutOfMemory),
-                    Driver(DriverError::OutOfMemory)
-                )
-                | (
-                    Driver(DriverError::Unsupported),
-                    Driver(DriverError::Unsupported)
-                )
-                | (FullScreenExclusiveModeLost, FullScreenExclusiveModeLost)
-                | (NotReady, NotReady)
-                | (SurfaceLost, SurfaceLost)
-                | (Timeout, Timeout)
-        )
-    }
 }
 
 impl From<DriverError> for SwapchainError {
@@ -1362,6 +2055,10 @@ impl SwapchainHandle {
     fn raw(&self) -> vk::SwapchainKHR {
         self.handle
     }
+
+    fn take(&mut self) -> Self {
+        Self::new(&self.device, std::mem::take(&mut self.handle))
+    }
 }
 
 impl Drop for SwapchainHandle {
@@ -1374,13 +2071,11 @@ impl Drop for SwapchainHandle {
     }
 }
 
-/// Opaque swapchain ownership identifier used by checked builds.
-#[cfg(feature = "checked")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SwapchainId(u64);
+/// Identifies one live swapchain allocation, independently of its Vulkan handle.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SwapchainGeneration(u64);
 
-#[cfg(feature = "checked")]
-impl SwapchainId {
+impl SwapchainGeneration {
     fn next() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1390,8 +2085,7 @@ impl SwapchainId {
 
 /// An opaque type representing a swapchain image.
 ///
-/// In checked builds, using a swapchain image with a different swapchain than the one that acquired
-/// it will panic.
+/// A swapchain accepts only images acquired from its current generation.
 #[derive(Debug)]
 #[read_only::embed]
 pub struct SwapchainImage {
@@ -1410,9 +2104,8 @@ pub struct SwapchainImage {
     #[readonly]
     pub suboptimal: bool,
 
-    #[cfg(feature = "checked")]
     #[readonly]
-    pub(self) swapchain_id: SwapchainId,
+    pub(self) generation: SwapchainGeneration,
 }
 
 impl SwapchainImage {
@@ -1429,10 +2122,14 @@ impl SwapchainImage {
                 index,
                 suboptimal: false,
 
-                #[cfg(feature = "checked")]
-                swapchain_id: SwapchainId::next(),
+                generation: SwapchainGeneration::next(),
             },
         }
+    }
+
+    /// Identifies the swapchain allocation from which this image was acquired.
+    pub fn generation(&self) -> SwapchainGeneration {
+        self.generation
     }
 
     /// Creates an acquired wrapper for the same native swapchain image.
@@ -1447,10 +2144,9 @@ impl SwapchainImage {
             read_only: ReadOnlySwapchainImage {
                 image: unsafe { self.image.to_detached() },
                 index: self.index,
-                suboptimal: false,
+                suboptimal: self.suboptimal,
 
-                #[cfg(feature = "checked")]
-                swapchain_id: self.swapchain_id,
+                generation: self.generation,
             },
         }
     }
@@ -1498,6 +2194,10 @@ pub struct SwapchainInfo {
     #[builder(default = vk::SharingMode::EXCLUSIVE)]
     pub image_sharing_mode: vk::SharingMode,
 
+    /// Requests NVIDIA low-latency sleep and markers when supported.
+    #[builder(default)]
+    pub low_latency: bool,
+
     /// The minimum number of presentable images that the application needs.
     #[builder(default = "2")]
     pub min_image_count: u32,
@@ -1513,6 +2213,10 @@ pub struct SwapchainInfo {
     /// Timeout in nanoseconds used when presenting an image.
     #[builder(default = "u64::MAX")]
     pub present_timeout: u64,
+
+    /// Requests absolute timing and asynchronous timing feedback when supported.
+    #[builder(default)]
+    pub present_timing: bool,
 
     /// The format and color space of the surface.
     #[builder(default)]
@@ -1534,10 +2238,12 @@ impl SwapchainInfo {
             height,
             image_array_layers: 1,
             image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+            low_latency: false,
             min_image_count: 2,
             pre_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
             present_mode: vk::PresentModeKHR::IMMEDIATE,
             present_timeout: u64::MAX,
+            present_timing: false,
             surface,
             width,
         }
@@ -1557,10 +2263,12 @@ impl SwapchainInfo {
             height,
             image_array_layers,
             image_sharing_mode,
+            low_latency,
             min_image_count,
             pre_transform,
             present_mode,
             present_timeout,
+            present_timing,
             surface,
             width,
         } = self;
@@ -1571,10 +2279,12 @@ impl SwapchainInfo {
         let height = Some(height);
         let image_array_layers = Some(image_array_layers);
         let image_sharing_mode = Some(image_sharing_mode);
+        let low_latency = Some(low_latency);
         let min_image_count = Some(min_image_count);
         let pre_transform = Some(pre_transform);
         let present_mode = Some(present_mode);
         let present_timeout = Some(present_timeout);
+        let present_timing = Some(present_timing);
         let surface = Some(surface);
         let width = Some(width);
 
@@ -1585,10 +2295,12 @@ impl SwapchainInfo {
             height,
             image_array_layers,
             image_sharing_mode,
+            low_latency,
             min_image_count,
             pre_transform,
             present_mode,
             present_timeout,
+            present_timing,
             surface,
             width,
         }
@@ -1611,10 +2323,12 @@ impl From<EffectiveSwapchainInfo> for SwapchainInfo {
             image_array_layers,
             image_count: _,
             image_sharing_mode,
+            low_latency,
             min_image_count,
             pre_transform,
             present_mode,
             present_timeout,
+            present_timing,
             surface,
             width,
         } = info;
@@ -1626,10 +2340,12 @@ impl From<EffectiveSwapchainInfo> for SwapchainInfo {
             height,
             image_array_layers,
             image_sharing_mode,
+            low_latency,
             min_image_count,
             pre_transform,
             present_mode,
             present_timeout,
+            present_timing,
             surface,
             width,
         }
@@ -1645,19 +2361,20 @@ impl SwapchainInfoBuilder {
 }
 
 #[derive(Debug)]
-struct SwapchainState<S> {
-    __: PhantomData<S>,
-    acquire_timeout: u64,
+struct SwapchainState {
+    acquired_image_count: u32,
+    generation: SwapchainGeneration,
     handle: SwapchainHandle,
+    has_present_operations: bool,
     images: Box<[Option<Image>]>,
-    present_timeout: u64,
+    low_latency: Option<LowLatency>,
+    replacement_confirmed: bool,
     retirement: PresentRetirement,
-
-    #[cfg(feature = "checked")]
-    swapchain_id: SwapchainId,
+    surface_min_image_count: u32,
+    timing: Option<PresentationTiming>,
 }
 
-impl<S> SwapchainState<S> {
+impl SwapchainState {
     fn handle(&self) -> vk::SwapchainKHR {
         self.handle.raw()
     }
@@ -1667,95 +2384,112 @@ impl<S> SwapchainState<S> {
         device: &Device,
         timeout: u64,
     ) -> Result<(), SwapchainError> {
-        if !self.retirement.present_pending {
-            return Ok(());
-        }
-
-        if !self.retirement.use_present_wait {
-            let queue = self.retirement.queue.expect("missing present queue");
-            let queue_wait_idle =
-                Device::with_queue(device, queue.family_index, queue.queue_index, |queue| {
-                    Device::queue_wait_idle(device, queue)
+        let started = (timeout != 0 && timeout != u64::MAX).then(Instant::now);
+        for backend in [PresentWaitBackend::Legacy, PresentWaitBackend::Wait2] {
+            let id = self
+                .retirement
+                .image_presents
+                .iter()
+                .flatten()
+                .filter(|present| present.wait == Some(backend))
+                .map(|present| present.id)
+                .max();
+            if let Some(id) = id {
+                let remaining = started.map_or(timeout, |started| {
+                    Duration::from_nanos(timeout)
+                        .saturating_sub(started.elapsed())
+                        .as_nanos() as u64
                 });
-
-            self.retirement.present_pending = false;
-            queue_wait_idle?;
-
-            return Ok(());
-        }
-
-        let swapchain = self.handle();
-        let mut res = None;
-
-        for present_id in self
-            .retirement
-            .image_present_ids
-            .iter_mut()
-            .filter_map(|present_id| present_id.map(|_| present_id))
-        {
-            let Some(id) = *present_id else {
-                unreachable!();
-            };
-
-            let wait_for_present =
-                unsafe { Self::wait_for_present(device, swapchain, id, timeout) };
-
-            *present_id = None;
-
-            if let Err(err) = wait_for_present
-                && !matches!(res, Some(SwapchainError::Driver(DriverError::Unsupported)))
-                && res
-                    .replace(err)
-                    .map(|old| old.different(err))
-                    .unwrap_or_default()
-            {
-                warn!("unsupported multi-error: {err:?}");
-
-                res = Some(SwapchainError::Driver(DriverError::Unsupported))
+                trace!("waiting for final {backend:?} present id={id} timeout_ns={remaining}");
+                self.wait_for_present_id(device, backend, id, remaining)?;
             }
         }
 
-        self.retirement.present_pending = false;
+        Ok(())
+    }
 
-        res.map(Result::Err).unwrap_or(Ok(()))
+    fn wait_for_present_id(
+        &mut self,
+        device: &Device,
+        backend: PresentWaitBackend,
+        present_id: u64,
+        timeout: u64,
+    ) -> Result<(), SwapchainError> {
+        let completed = self.retirement.completed_present_ids[backend as usize];
+        if present_id > completed {
+            unsafe {
+                Self::wait_for_present(device, self.handle(), backend, present_id, timeout)?;
+            }
+            self.retirement.completed_present_ids[backend as usize] = present_id;
+        }
+
+        Ok(())
     }
 
     unsafe fn wait_for_present(
         device: &Device,
         swapchain: vk::SwapchainKHR,
+        backend: PresentWaitBackend,
         present_id: u64,
         timeout: u64,
     ) -> Result<(), SwapchainError> {
-        unsafe {
-            Device::expect_vk_khr_present_wait(device)
-                .wait_for_present(swapchain, present_id, timeout)
-                .map_err(|err| {
-                    warn!("unable to wait for present: {err}");
+        let result = match backend {
+            PresentWaitBackend::Legacy => unsafe {
+                Device::expect_vk_khr_present_wait(device)
+                    .wait_for_present(swapchain, present_id, timeout)
+            },
+            PresentWaitBackend::Wait2 => {
+                let wait = Device::present_wait2(device).expect("missing VK_KHR_present_wait2");
+                let info = raw::PresentWait2InfoKHR {
+                    present_id,
+                    timeout,
+                    ..Default::default()
+                };
+                let result = unsafe {
+                    wait(
+                        wsi::device_handle(device),
+                        wsi::swapchain_handle(swapchain),
+                        &info,
+                    )
+                };
 
-                    match err {
-                        vk::Result::ERROR_DEVICE_LOST => SwapchainError::DeviceLost,
-                        vk::Result::ERROR_SURFACE_LOST_KHR => SwapchainError::SurfaceLost,
-                        vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => {
-                            SwapchainError::FullScreenExclusiveModeLost
-                        }
-                        vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR => {
-                            SwapchainError::NotReady
-                        }
-                        _ => SwapchainError::SurfaceLost,
-                    }
-                })
+                wsi::result(result).result()
+            }
+        };
+        match result {
+            Ok(()) | Err(vk::Result::SUBOPTIMAL_KHR) => Ok(()),
+            Err(vk::Result::TIMEOUT) => Err(SwapchainError::Timeout),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Err(SwapchainError::NotReady),
+            Err(vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
+                Err(SwapchainError::FullScreenExclusiveModeLost)
+            }
+            Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Err(SwapchainError::SurfaceLost),
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(SwapchainError::DeviceLost),
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) => {
+                Err(DriverError::OutOfMemory.into())
+            }
+            Err(err) => {
+                warn!("unable to wait for present: {err}");
+
+                Err(DriverError::Unsupported.into())
+            }
         }
     }
-}
 
-impl SwapchainState<Live> {
-    fn create(
+    fn create_info(
         surface: &Surface,
-        requested_info: &mut SwapchainInfo,
-        old_swapchain: Option<vk::SwapchainKHR>,
-    ) -> Result<(Self, EffectiveSwapchainInfo), DriverError> {
+        mut requested_info: SwapchainInfo,
+    ) -> Result<(vk::SwapchainCreateInfoKHR<'static>, u32), SwapchainError> {
         let device = &surface.device;
-        let surface_caps = Surface::capabilities(surface)?;
+        let surface_caps = unsafe {
+            Device::expect_vk_khr_surface(device)
+                .get_physical_device_surface_capabilities(device.physical.handle, surface.handle)
+        }
+        .map_err(|err| {
+            warn!("unable to get surface capabilities: {err}");
+
+            map_swapchain_driver_error(err)
+        })?;
 
         {
             let composite_alpha = Surface::composite_alpha_or_default(
@@ -1818,7 +2552,11 @@ impl SwapchainState<Live> {
         }
 
         {
-            let present_modes = Surface::present_modes(surface)?;
+            let present_modes = surface.present_modes_vk().map_err(|err| {
+                warn!("unable to get present modes: {err}");
+
+                map_swapchain_driver_error(err)
+            })?;
             if !present_modes.contains(&requested_info.present_mode) {
                 warn!(
                     "requested present mode unsupported: {:?}; falling back to FIFO",
@@ -1853,7 +2591,7 @@ impl SwapchainState<Live> {
                     requested_info.width, requested_info.height
                 );
 
-                return Err(DriverError::Unsupported);
+                return Err(SwapchainError::NotReady);
             }
         }
 
@@ -1867,7 +2605,7 @@ impl SwapchainState<Live> {
             surface_caps.supported_usage_flags,
         )?;
 
-        let mut swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
+        let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
             .clipped(requested_info.clipped)
             .composite_alpha(requested_info.composite_alpha)
             .image_color_space(requested_info.surface.color_space)
@@ -1876,33 +2614,82 @@ impl SwapchainState<Live> {
             .image_sharing_mode(requested_info.image_sharing_mode)
             .image_usage(image_usage)
             .min_image_count(requested_info.min_image_count)
-            .old_swapchain(old_swapchain.unwrap_or_default())
             .pre_transform(requested_info.pre_transform)
             .present_mode(requested_info.present_mode)
             .image_array_layers(requested_info.image_array_layers)
             .surface(surface.handle);
 
-        let queue_family_indices = matches!(
-            requested_info.image_sharing_mode,
-            vk::SharingMode::CONCURRENT
-        )
-        .then(|| (0..device.physical.queue_families.len() as u32).collect::<Box<_>>());
+        Ok((swapchain_create_info, surface_caps.min_image_count))
+    }
+
+    fn create(
+        surface: &Surface,
+        create: &vk::SwapchainCreateInfoKHR<'_>,
+        surface_min_image_count: u32,
+        requested_info: SwapchainInfo,
+        old_swapchain: vk::SwapchainKHR,
+        timing_queue_failed: bool,
+    ) -> Result<(Self, EffectiveSwapchainInfo), SwapchainError> {
+        let device = &surface.device;
+        let mut create = create.old_swapchain(old_swapchain);
+        let queue_family_indices = matches!(create.image_sharing_mode, vk::SharingMode::CONCURRENT)
+            .then(|| (0..device.physical.queue_families.len() as u32).collect::<Box<_>>());
 
         if let Some(queue_family_indices) = &queue_family_indices {
-            swapchain_create_info =
-                swapchain_create_info.queue_family_indices(queue_family_indices);
+            create = create.queue_family_indices(queue_family_indices);
+        }
+
+        let timed_mode = matches!(
+            create.present_mode,
+            vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED | FIFO_LATEST_READY
+        );
+        let support = surface
+            .presentation_support(
+                requested_info.present_timing && !timing_queue_failed && timed_mode,
+                requested_info.low_latency,
+            )
+            .unwrap_or_else(|err| {
+                warn!("unable to get optional surface presentation capabilities: {err}");
+
+                Default::default()
+            });
+        let timing_stage = PresentTimingStage::nearest(support.timing_stages);
+        let mut flags = raw::SwapchainCreateFlagsKHR::empty();
+        if support.id2 {
+            flags |= raw::SwapchainCreateFlagsKHR::PRESENT_ID_2;
+        }
+
+        if support.wait2 {
+            flags |= raw::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
+        }
+
+        if timing_stage.is_some() {
+            flags |= raw::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
+        }
+        create.flags |= vk::SwapchainCreateFlagsKHR::from_raw(flags.bits());
+
+        let enable_low_latency = support.latency_modes.contains(&create.present_mode);
+        if requested_info.low_latency && !enable_low_latency {
+            debug!(
+                "nvidia low latency unavailable for {:?} presentation",
+                create.present_mode
+            );
+        }
+
+        let mut latency_create =
+            vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+        if enable_low_latency {
+            create = create.push_next(&mut latency_create);
         }
 
         let vk_khr_swapchain = Device::expect_vk_khr_swapchain(device);
         let mut handle = unsafe {
             vk_khr_swapchain
-                .create_swapchain(&swapchain_create_info, None)
+                .create_swapchain(&create, None)
                 .map_err(|err| {
                     warn!("unable to create swapchain: {err}");
 
-                    // TODO: Improve error handling
-
-                    DriverError::Unsupported
+                    map_swapchain_driver_error(err)
                 })?
         };
         let images = unsafe {
@@ -1911,36 +2698,16 @@ impl SwapchainState<Live> {
                 .map_err(|err| {
                     SwapchainHandle::destroy_raw(device, &mut handle);
 
-                    match err {
-                        vk::Result::INCOMPLETE => {
-                            warn!("invalid swapchain image enumeration: incomplete");
+                    warn!("unable to get swapchain images: {err}");
 
-                            DriverError::InvalidData
-                        }
-                        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-                        | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
-                            warn!("unable to get swapchain images: {err}");
-
-                            DriverError::OutOfMemory
-                        }
-                        _ => {
-                            error!("unable to get swapchain images: {err}");
-
-                            DriverError::Unsupported
-                        }
-                    }
+                    map_swapchain_driver_error(err)
                 })?
         };
 
-        #[cfg(feature = "checked")]
-        let swapchain_id = SwapchainId::next();
-
-        let vk::Extent2D { height, width } = image_extent;
-        let vk::SwapchainCreateInfoKHR {
-            image_format,
-            image_array_layers,
-            ..
-        } = swapchain_create_info;
+        let vk::Extent2D { height, width } = create.image_extent;
+        let image_format = create.image_format;
+        let image_array_layers = create.image_array_layers;
+        let image_usage = create.image_usage;
 
         let images = {
             let image_info = ImageInfo::image_2d_array(
@@ -1966,6 +2733,38 @@ impl SwapchainState<Live> {
         };
 
         let image_count = images.len() as _;
+        let retirement = PresentRetirement::new(
+            image_count as _,
+            support.id2,
+            support.wait2,
+            device.physical.vk_khr_present_wait.is_some(),
+        );
+        let timing = timing_stage.and_then(|stage| {
+            match PresentationTiming::create(device, handle, stage, retirement.wait_backend(true)) {
+                Ok(timing) => Some(timing),
+                Err(err) => {
+                    warn!("unable to initialize swapchain present timing: {err}");
+
+                    None
+                }
+            }
+        });
+        let low_latency = enable_low_latency
+            .then(|| LowLatency::create(device, handle))
+            .and_then(|latency| match latency {
+                Ok(latency) => {
+                    info!(
+                        "nvidia low latency enabled for {:?} presentation",
+                        create.present_mode
+                    );
+                    Some(latency)
+                }
+                Err(err) => {
+                    warn!("unable to enable low latency on swapchain: {err}");
+
+                    None
+                }
+            });
 
         let info = {
             let SwapchainInfo {
@@ -1973,9 +2772,10 @@ impl SwapchainState<Live> {
                 clipped,
                 image_array_layers,
                 present_timeout,
+                present_timing,
                 surface,
                 ..
-            } = *requested_info;
+            } = requested_info;
             let vk::SwapchainCreateInfoKHR {
                 composite_alpha,
                 image_sharing_mode,
@@ -1983,7 +2783,7 @@ impl SwapchainState<Live> {
                 pre_transform,
                 present_mode,
                 ..
-            } = swapchain_create_info;
+            } = create;
 
             EffectiveSwapchainInfo {
                 acquire_timeout,
@@ -1993,10 +2793,12 @@ impl SwapchainState<Live> {
                 image_array_layers,
                 image_count,
                 image_sharing_mode,
+                low_latency: low_latency.is_some(),
                 min_image_count,
                 pre_transform,
                 present_mode,
                 present_timeout,
+                present_timing,
                 surface,
                 width,
             }
@@ -2007,23 +2809,18 @@ impl SwapchainState<Live> {
             info.width, info.height, info.present_mode, info.surface.format,
         );
 
-        let use_present_wait = {
-            surface.device.physical.vk_khr_present_id.is_some()
-                && surface.device.physical.vk_khr_present_wait.is_some()
-        };
-
         Ok((
             Self {
-                acquire_timeout: info.acquire_timeout,
+                acquired_image_count: 0,
+                generation: SwapchainGeneration::next(),
                 handle: SwapchainHandle::new(device, handle),
+                has_present_operations: false,
                 images,
-                present_timeout: info.present_timeout,
-                retirement: PresentRetirement::new(image_count as _, use_present_wait),
-
-                #[cfg(feature = "checked")]
-                swapchain_id,
-
-                __: PhantomData,
+                low_latency,
+                replacement_confirmed: false,
+                retirement,
+                surface_min_image_count,
+                timing,
             },
             info,
         ))
@@ -2033,15 +2830,12 @@ impl SwapchainState<Live> {
         &mut self,
         device: &Device,
         acquired: vk::Semaphore,
+        fence: vk::Fence,
+        timeout: u64,
     ) -> Result<SwapchainImage, AcquireImageError> {
         let res = unsafe {
             Device::expect_vk_khr_swapchain(device)
-                .acquire_next_image(
-                    self.handle(),
-                    self.acquire_timeout,
-                    acquired,
-                    vk::Fence::null(),
-                )
+                .acquire_next_image(self.handle(), timeout, acquired, fence)
                 .map_err(|err| match err {
                     vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => {
                         SwapchainError::FullScreenExclusiveModeLost.into()
@@ -2051,7 +2845,7 @@ impl SwapchainState<Live> {
                     vk::Result::TIMEOUT => SwapchainError::Timeout.into(),
                     vk::Result::ERROR_DEVICE_LOST => SwapchainError::DeviceLost.into(),
                     vk::Result::ERROR_SURFACE_LOST_KHR => SwapchainError::SurfaceLost.into(),
-                    _ => AcquireImageError::Swapchain(DriverError::Unsupported.into()),
+                    err => map_swapchain_driver_error(err).into(),
                 })
         };
 
@@ -2078,6 +2872,7 @@ impl SwapchainState<Live> {
             .get_mut(index as usize)
             .map(|image| image.take().expect("expected available image"))
             .expect("expected image");
+        self.acquired_image_count += 1;
 
         let swapchain_image = SwapchainImage {
             read_only: ReadOnlySwapchainImage {
@@ -2085,60 +2880,27 @@ impl SwapchainState<Live> {
                 index,
                 suboptimal,
 
-                #[cfg(feature = "checked")]
-                swapchain_id: self.swapchain_id,
+                generation: self.generation,
             },
         };
 
         Ok(swapchain_image)
     }
 
-    fn clear_present_id(&mut self, image_idx: usize) {
-        let present_id = &mut self.retirement.image_present_ids[image_idx];
-
-        debug_assert!(present_id.is_some());
-
-        *present_id = None;
-    }
-
-    fn into_retired(self) -> SwapchainState<Retired> {
-        SwapchainState {
-            acquire_timeout: self.acquire_timeout,
-            handle: self.handle,
-            images: self.images,
-            present_timeout: self.present_timeout,
-            retirement: self.retirement,
-
-            #[cfg(feature = "checked")]
-            swapchain_id: self.swapchain_id,
-
-            __: PhantomData,
-        }
-    }
-
-    fn mark_present_queued(&mut self, image: SwapchainImage, queue: QueueAddress) {
+    fn return_image(&mut self, image: SwapchainImage) {
         let ReadOnlySwapchainImage { image, index, .. } = image.read_only;
-
-        self.images[index as usize] = Some(image);
-        self.retirement.present_pending = true;
-        self.retirement.queue = Some(queue);
+        let entry = &mut self.images[index as usize];
+        debug_assert!(entry.is_none());
+        // Reset graph access tracking on reacquire; the acquire semaphore protects the previous
+        // presentation and this image's contents need not be preserved.
+        *entry = Some(unsafe { image.to_detached() });
+        self.acquired_image_count -= 1;
     }
 
-    fn next_present_id(&mut self, image_idx: usize) -> Option<u64> {
-        if !self.retirement.use_present_wait {
-            return None;
-        }
-
-        let next_present_id = self.retirement.next_present_id;
-        self.retirement.next_present_id += 1;
-
-        let present_id = &mut self.retirement.image_present_ids[image_idx];
-
-        debug_assert!(present_id.is_none());
-
-        *present_id = Some(next_present_id);
-
-        Some(next_present_id)
+    fn mark_present_queued(&mut self, index: u32, present: QueuedPresent) {
+        // The new present waits on rendering, which waits on acquisition of this image and
+        // therefore follows its previous presentation. Failed presents leave the old ID intact.
+        self.retirement.image_presents[index as usize] = Some(present);
     }
 
     fn wait_for_present_idx(
@@ -2147,47 +2909,15 @@ impl SwapchainState<Live> {
         image_idx: u32,
         timeout: u64,
     ) -> Result<(), SwapchainError> {
-        let swapchain = self.handle();
-        let Some(image_present_id) = self
-            .retirement
-            .image_present_ids
-            .get_mut(image_idx as usize)
+        let Some(QueuedPresent {
+            id,
+            wait: Some(backend),
+        }) = self.retirement.queued_present(image_idx)
         else {
             return Ok(());
         };
-        let Some(present_id) = *image_present_id else {
-            return Ok(());
-        };
 
-        unsafe {
-            Self::wait_for_present(device, swapchain, present_id, timeout)?;
-        }
-
-        *image_present_id = None;
-
-        if self
-            .retirement
-            .image_present_ids
-            .iter()
-            .all(Option::is_none)
-        {
-            self.retirement.present_pending = false;
-        }
-
-        Ok(())
-    }
-}
-
-impl SwapchainState<Retired> {
-    fn destroy_when_idle(mut self, device: &Device) -> Result<(), SwapchainError> {
-        self.wait_until_retired(device, self.present_timeout)?;
-        self.handle.destroy();
-
-        Ok(())
-    }
-
-    fn wait_until_retired(&mut self, device: &Device, timeout: u64) -> Result<(), SwapchainError> {
-        self.wait_for_all_presents(device, timeout)
+        self.wait_for_present_id(device, backend, id, timeout)
     }
 }
 
@@ -2198,6 +2928,36 @@ mod test {
     type Info = SwapchainInfo;
     type Builder = SwapchainInfoBuilder;
     type EffectiveInfo = EffectiveSwapchainInfo;
+
+    #[test]
+    fn consecutive_retirements_require_a_later_completed_replacement() {
+        let first = SwapchainGeneration::next();
+        let second = SwapchainGeneration::next();
+        let third = SwapchainGeneration::next();
+        let fourth = SwapchainGeneration::next();
+
+        // Three generations were retired before a replacement acquired a presented image.
+        let mut retired = vec![(first, ()), (second, ()), (third, ())];
+        release_replaced_generations(&mut retired, second);
+        assert_eq!(retired, [(second, ()), (third, ())]);
+        release_replaced_generations(&mut retired, first);
+        assert_eq!(retired, [(second, ()), (third, ())]);
+        release_replaced_generations(&mut retired, fourth);
+        assert!(retired.is_empty());
+    }
+
+    #[test]
+    fn replacement_requires_a_reacquire_of_a_presented_image_even_without_present_ids() {
+        let mut presents = PresentRetirement::new(2, false, false, false);
+        assert!(!presents.proves_replacement(0, false));
+
+        // This image was successfully presented without VK_KHR_present_wait.
+        presents.image_presents[0] = Some(QueuedPresent::default());
+        assert_eq!(presents.queued_present(0).unwrap().id, 0);
+        assert!(presents.proves_replacement(0, false));
+        assert!(!presents.proves_replacement(0, true));
+        assert!(!presents.proves_replacement(1, false));
+    }
 
     #[test]
     pub fn swapchain_info() {
@@ -2237,10 +2997,12 @@ mod test {
             image_array_layers: 2,
             image_count: 7,
             image_sharing_mode: vk::SharingMode::CONCURRENT,
+            low_latency: true,
             min_image_count: 3,
             pre_transform: vk::SurfaceTransformFlagsKHR::ROTATE_90,
             present_mode: vk::PresentModeKHR::FIFO,
             present_timeout: 999,
+            present_timing: true,
             surface: vk::SurfaceFormatKHR::default()
                 .format(vk::Format::B8G8R8A8_UNORM)
                 .color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR),
@@ -2256,10 +3018,12 @@ mod test {
                 height: 123,
                 image_array_layers: 2,
                 image_sharing_mode: vk::SharingMode::CONCURRENT,
+                low_latency: true,
                 min_image_count: 3,
                 pre_transform: vk::SurfaceTransformFlagsKHR::ROTATE_90,
                 present_mode: vk::PresentModeKHR::FIFO,
                 present_timeout: 999,
+                present_timing: true,
                 surface: vk::SurfaceFormatKHR::default()
                     .format(vk::Format::B8G8R8A8_UNORM)
                     .color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR),

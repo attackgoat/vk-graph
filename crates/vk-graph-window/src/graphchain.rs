@@ -1,15 +1,21 @@
 //! Window graphchain creation, acquisition, and presentation helpers.
 
+pub use vk_graph::driver::swapchain::{
+    LatencySleepStatus, PresentError, PresentFailure, PresentId, PresentOptions, PresentResult,
+    PresentTimingSample, PresentTimingStage, PresentWaitStatus, PresentationRefresh,
+    SwapchainGeneration,
+};
+
 use {
     derive_builder::Builder,
     log::{Level, log_enabled, trace, warn},
     std::{
         error::Error,
         fmt::{Debug, Formatter},
-        mem::{discriminant, take},
         ops::Deref,
         slice,
         thread::panicking,
+        time::{Duration, Instant},
     },
     vk_graph::{
         Graph,
@@ -21,31 +27,33 @@ use {
             fence::Fence,
             surface::Surface,
             swapchain::{
-                PresentError, PresentFailure, PresentInfo, PresentResult, Swapchain,
-                SwapchainError, SwapchainImage, SwapchainInfo, SwapchainInfoBuilder,
+                FIFO_LATEST_READY, PresentInfo, Swapchain, SwapchainError, SwapchainImage,
+                SwapchainInfo, SwapchainInfoBuilder,
             },
         },
         node::SwapchainImageNode,
         pool::{Pool, SubmissionPool},
-        submission::{QueueSubmitInfo, RecordSelection, SemaphoreSubmitInfo, TimestampQueryPool},
+        submission::{
+            QueueSubmitInfo, RecordSelection, SemaphoreSubmitInfo, Submission, TimestampQueryPool,
+        },
     },
 };
 
 /// A physical display interface.
 #[read_only::embed]
 pub struct Graphchain {
+    acquired_count: usize,
     frame_idx: usize,
-    frames: Box<[FrameSlot]>,
+    frames: Vec<FrameSlot>,
     image_frames: Vec<usize>,
     last_present_queue_index: u32,
-    recreate_pending: bool,
     requested_info: GraphchainInfo,
-    strategy: PresentRetirementStrategy,
+    rendered: PerImageSemaphore,
 
     /// Effective runtime information for the live graphchain.
     ///
     /// Calls to [`set_info`](Self::set_info) update the requested configuration. This field is
-    /// updated lazily after the next successful acquire recreates the swapchain.
+    /// updated when an acquire recreates the swapchain.
     ///
     /// _Note:_ This field is read-only.
     #[readonly]
@@ -93,29 +101,6 @@ impl Graphchain {
             })
             .ok_or(DriverError::Unsupported)?;
 
-        let strategy = PresentRetirementStrategy::for_swapchain(&swapchain);
-
-        let mut frames = Vec::with_capacity(info.frame_capacity);
-        for _ in 0..info.frame_capacity {
-            let cmd_buf = CommandBuffer::create(
-                &swapchain.surface.device,
-                CommandBufferInfo::new(queue_family_index),
-            )?;
-            let fence = Fence::create(&swapchain.surface.device, false)?;
-            let swapchain_acquired = Device::create_semaphore(&swapchain.surface.device)?;
-            Device::try_set_debug_utils_object_name(
-                &swapchain.surface.device,
-                swapchain_acquired,
-                "graphchain acquired semaphore",
-            );
-
-            frames.push(FrameSlot {
-                cmd_buf,
-                fence,
-                swapchain_acquired,
-            });
-        }
-
         let effective_info = {
             let GraphchainInfo {
                 acquire_timeout,
@@ -123,8 +108,10 @@ impl Graphchain {
                 composite_alpha,
                 frame_capacity,
                 height,
+                low_latency: _,
                 min_image_count,
                 present_mode,
+                present_timing,
                 surface,
                 width,
             } = info;
@@ -137,119 +124,232 @@ impl Graphchain {
                 frame_count: frame_capacity,
                 height,
                 image_count: swapchain.info.image_count as usize,
+                low_latency: swapchain.info.low_latency,
                 min_image_count,
                 present_mode,
+                present_timing,
                 queue_family_index,
                 surface,
                 width,
             }
         };
 
-        Ok(Self {
-            frame_idx: info.frame_capacity - 1,
-            frames: frames.into_boxed_slice(),
+        let mut graphchain = Self {
+            acquired_count: 0,
+            frame_idx: 0,
+            frames: Vec::new(),
             image_frames: Vec::new(),
             last_present_queue_index: 0,
-            recreate_pending: false,
             requested_info: info,
-            strategy,
+            rendered: PerImageSemaphore::default(),
             read_only: ReadOnlyGraphchain {
                 info: effective_info,
                 swapchain,
             },
-        })
+        };
+
+        graphchain.refresh_effective_info();
+        graphchain.ensure_frame_count()?;
+        graphchain.frame_idx = graphchain.frames.len() - 1;
+
+        Ok(graphchain)
     }
 
     /// Acquires the next available swapchain image for rendering.
+    ///
+    /// A pending recreation retires unused acquisitions. Drop their image wrappers before
+    /// calling this method. For a FIFO pair use [`Self::acquire_next_image_same_generation`].
+    /// The configured timeout covers WSI acquisition, present-ID waits, and fence waits during
+    /// recreation. It does not bound ordinary frame-slot fence waits, queue submission, or the
+    /// driver's work to create the replacement swapchain.
     pub fn acquire_next_image(&mut self) -> Result<Option<SwapchainImage>, GraphchainError> {
-        if self.recreate_pending || self.read_only.swapchain.recreate_pending {
-            for frame in &mut self.frames {
-                if frame.fence.is_queued() {
-                    frame.fence.wait()?.reset()?;
-                }
+        let timeout = self.read_only.info.acquire_timeout;
+        let started = (timeout != 0 && timeout != u64::MAX).then(Instant::now);
+        let remaining_timeout = || match started {
+            Some(started) => Duration::from_nanos(timeout)
+                .saturating_sub(started.elapsed())
+                .as_nanos() as u64,
+            None => timeout,
+        };
+
+        if self.read_only.swapchain.recreate_pending {
+            match self.recreate(remaining_timeout) {
+                Ok(()) => {}
+                Err(
+                    SwapchainError::NotReady
+                    | SwapchainError::Timeout
+                    | SwapchainError::FullScreenExclusiveModeLost,
+                ) => return Ok(None),
+                Err(err) => return Err(err.into()),
             }
-
-            self.strategy
-                .retire_pending(&mut self.read_only.swapchain)?;
-
-            if self.read_only.swapchain.recreate_pending {
-                // Workaround for Nvidia Linux driver 595.x: destroying the old swapchain
-                // before `vkQueuePresentKHR` finishes triggers VUID-vkDestroySemaphore-semaphore-05149.
-                #[cfg(target_os = "linux")]
-                {
-                    const NVIDIA_VENDOR_ID: u32 = 0x10DE;
-
-                    let device = &self.read_only.swapchain.surface.device;
-                    let props = &device.physical.properties_v1_0;
-
-                    let is_nvidia = props.vendor_id == NVIDIA_VENDOR_ID;
-                    // Nvidia encodes driver version as: (major << 22) | (minor << 14) | ...
-                    let driver_major = props.driver_version >> 22;
-
-                    if is_nvidia && driver_major == 595 {
-                        log::debug!(
-                            "Applying resize synchronization workaround for Nvidia driver 595.x \
-                            (vendor_id=0x{:X}, driver_version=0x{:X})",
-                            props.vendor_id,
-                            props.driver_version
-                        );
-
-                        Device::with_queue(
-                            device,
-                            self.read_only.info.queue_family_index,
-                            self.last_present_queue_index,
-                            |queue| Device::queue_wait_idle(device, queue),
-                        )?;
-                    }
-                }
-
-                self.read_only.swapchain.recreate()?;
-            }
-
-            self.strategy
-                .reset(&self.read_only.swapchain.surface.device);
-            self.strategy.reselect(&self.read_only.swapchain);
-            self.image_frames.clear();
-            self.recreate_pending = false;
         }
 
-        self.frame_idx += 1;
-        self.frame_idx %= self.frames.len();
+        self.refresh_effective_info();
+        self.ensure_frame_count()?;
 
-        let frame = &mut self.frames[self.frame_idx];
+        let frame_idx = self.next_frame_idx();
+        if !self.prepare_frame(frame_idx, true)? {
+            return Ok(None);
+        }
+
+        if !self.wait_for_frame_present(frame_idx, remaining_timeout())? {
+            return Ok(None);
+        }
+
+        self.frame_idx = frame_idx;
+        let result =
+            self.acquire_frame(self.swapchain_generation(), frame_idx, remaining_timeout());
+        self.rendered.collect_retired(&self.read_only.swapchain);
+        result
+    }
+
+    /// Identifies the current swapchain allocation.
+    pub fn swapchain_generation(&self) -> SwapchainGeneration {
+        self.read_only.swapchain.generation()
+    }
+
+    /// Whether the live swapchain supports holding two images for FIFO presentation.
+    ///
+    /// Requires at least three images, present IDs and waits, and room to acquire a second image
+    /// within the surface's forward-progress limit. FIFO Latest Ready also requires an explicit
+    /// request for that mode and working absolute timing. This checks capabilities only.
+    pub fn supports_paired_present(&self) -> bool {
+        let swapchain = &self.read_only.swapchain;
+
+        let supports_mode = swapchain.info.present_mode == vk::PresentModeKHR::FIFO
+            || (swapchain.info.present_mode == FIFO_LATEST_READY
+                && self.requested_info.present_mode == FIFO_LATEST_READY
+                && self.presentation_timing_supported());
+
+        supports_mode
+            && swapchain.info.image_count >= 3
+            && swapchain.supports_present_wait()
+            && swapchain.can_acquire_second_image()
+    }
+
+    /// Whether a second FIFO image can be requested while the first is still held.
+    ///
+    /// Requires present-wait, at least three swapchain images, a spare image within the surface's
+    /// forward-progress limit, and a reusable next frame slot. Polls the slot without waiting.
+    /// A successful preflight does not guarantee WSI can supply the image by a deadline.
+    pub fn can_acquire_second_image(
+        &mut self,
+        generation: SwapchainGeneration,
+    ) -> Result<bool, GraphchainError> {
+        let swapchain = &self.read_only.swapchain;
+        if swapchain.recreate_pending
+            || generation != swapchain.generation()
+            || !self.supports_paired_present()
+            || self.acquired_count != 1
+        {
+            return Ok(false);
+        }
+
+        let frame_idx = self.next_frame_idx();
+
+        Ok(self.prepare_frame(frame_idx, false)? && self.wait_for_frame_present(frame_idx, 0)?)
+    }
+
+    /// Reserves a second image on `generation` while the first image is still held.
+    ///
+    /// `timeout_ns` must be finite; zero polls. No recreation or blocking frame-slot wait takes
+    /// place. `None` leaves the initial acquisition intact and does not advance the slot. If an
+    /// acquire or present wait reported out-of-date or exclusive ownership loss,
+    /// `swapchain.recreate_pending` is set and the initial image must be retired. A timeout
+    /// or unavailable slot does not set that flag.
+    /// `Some(image)` may be suboptimal; either present it or retire it with
+    /// [`Self::retire_acquired_images`]. The two acquisitions may be presented in either order.
+    pub fn acquire_next_image_same_generation(
+        &mut self,
+        generation: SwapchainGeneration,
+        timeout_ns: u64,
+    ) -> Result<Option<SwapchainImage>, GraphchainError> {
+        if timeout_ns == u64::MAX {
+            return Err(DriverError::InvalidData.into());
+        }
+
+        if !self.can_acquire_second_image(generation)? {
+            return Ok(None);
+        }
+
+        self.acquire_frame(generation, self.next_frame_idx(), timeout_ns)
+    }
+
+    fn next_frame_idx(&self) -> usize {
+        (self.frame_idx + 1) % self.frames.len()
+    }
+
+    fn prepare_frame(&mut self, frame_idx: usize, blocking: bool) -> Result<bool, GraphchainError> {
+        let frame = &mut self.frames[frame_idx];
+        if frame.acquired_image.is_some() {
+            return Ok(false);
+        }
 
         if frame.fence.is_queued() {
-            frame.fence.wait()?.reset()?;
+            if blocking {
+                frame.fence.wait()?;
+            } else if !frame.fence.status()? {
+                return Ok(false);
+            }
+
+            frame.fence.reset()?;
         }
 
-        self.strategy.prepare_frame(
-            &frame.cmd_buf.device,
-            &mut self.read_only.swapchain,
-            self.frame_idx,
-        )?;
+        Ok(true)
+    }
 
-        let swapchain_image = match self
-            .read_only
-            .swapchain
-            .acquire_next_image(frame.swapchain_acquired)
-        {
+    fn wait_for_frame_present(
+        &mut self,
+        frame_idx: usize,
+        timeout: u64,
+    ) -> Result<bool, GraphchainError> {
+        let frame = &mut self.frames[frame_idx];
+        let Some(id) = frame.pending_present else {
+            return Ok(true);
+        };
+
+        if self.read_only.swapchain.wait_for_present(id, timeout)? != PresentWaitStatus::Complete {
+            return Ok(false);
+        }
+
+        frame.pending_present = None;
+
+        Ok(true)
+    }
+
+    fn acquire_frame(
+        &mut self,
+        generation: SwapchainGeneration,
+        frame_idx: usize,
+        timeout: u64,
+    ) -> Result<Option<SwapchainImage>, GraphchainError> {
+        let swapchain = &mut self.read_only.swapchain;
+        let frame = &mut self.frames[frame_idx];
+        let swapchain_image = match swapchain.acquire_next_image_same_generation(
+            generation,
+            frame.swapchain_acquired,
+            timeout,
+        ) {
             Ok(acquired) => acquired,
-            Err(SwapchainError::DeviceLost) => return Err(GraphchainError::DeviceLost),
-            Err(SwapchainError::Driver(err)) => return Err(GraphchainError::Driver(err)),
             Err(
                 SwapchainError::FullScreenExclusiveModeLost
                 | SwapchainError::NotReady
                 | SwapchainError::Timeout,
             ) => return Ok(None),
-            Err(SwapchainError::SurfaceLost) => {
-                return Err(GraphchainError::SurfaceLost);
-            }
+            Err(err) => return Err(err.into()),
         };
 
-        if swapchain_image.suboptimal {
-            self.recreate_pending = true;
-        }
+        let image_idx = swapchain_image.index as usize;
+        debug_assert!(frame.acquired_image.is_none());
+        frame.acquired_image = Some(swapchain_image.index);
+        self.acquired_count += 1;
+        self.image_frames[image_idx] = frame_idx;
+        self.frame_idx = frame_idx;
 
+        Ok(Some(swapchain_image))
+    }
+
+    fn refresh_effective_info(&mut self) {
         let swapchain_info = self.read_only.swapchain.info;
         self.read_only.info.acquire_timeout = swapchain_info.acquire_timeout;
         self.read_only.info.clipped = swapchain_info.clipped;
@@ -257,7 +357,9 @@ impl Graphchain {
         self.read_only.info.frame_capacity = self.requested_info.frame_capacity;
         self.read_only.info.height = swapchain_info.height;
         self.read_only.info.image_count = swapchain_info.image_count as usize;
+        self.read_only.info.low_latency = swapchain_info.low_latency;
         self.read_only.info.present_mode = swapchain_info.present_mode;
+        self.read_only.info.present_timing = swapchain_info.present_timing;
         self.read_only.info.surface = swapchain_info.surface;
         self.read_only.info.width = swapchain_info.width;
 
@@ -268,20 +370,97 @@ impl Graphchain {
             .frame_capacity
             .max(self.read_only.info.image_count);
 
-        self.ensure_frame_count()?;
+        self.image_frames.resize(self.read_only.info.image_count, 0);
+    }
 
-        while swapchain_image.index >= self.image_frames.len() as u32 {
-            self.image_frames.push(0);
+    /// Requests swapchain retirement before the next ordinary acquire.
+    ///
+    /// Use this after dropping an acquired image that will not be presented. It is safe to call
+    /// after presenting another held image, and is redundant if the present already requested
+    /// recreation. Acquisitions that should still be presented may be used until the next ordinary
+    /// acquire. Recreation or shutdown drains any unconsumed acquire semaphores.
+    pub fn retire_acquired_images(&mut self) {
+        self.read_only.swapchain.request_recreate();
+    }
+
+    fn recreate(&mut self, remaining_timeout: impl Fn() -> u64) -> Result<(), SwapchainError> {
+        self.drain_frames(&remaining_timeout)?;
+
+        let swapchain = &mut self.read_only.swapchain;
+        let generation = swapchain.generation();
+        let result = swapchain.recreate_with_present_timeout(remaining_timeout());
+        if result.is_ok() || swapchain.handle == vk::SwapchainKHR::null() {
+            // vkCreateSwapchainKHR retires a supplied oldSwapchain even if creation fails.
+            self.rendered.retire(generation);
+        }
+        self.rendered.collect_retired(swapchain);
+        result?;
+
+        for frame in &mut self.frames {
+            frame.pending_present = None;
         }
 
-        self.image_frames[swapchain_image.index as usize] = self.frame_idx;
-        self.strategy.acquire_image(
-            &self.read_only.swapchain.surface.device,
-            self.frame_idx,
-            swapchain_image.index,
-        )?;
+        Ok(())
+    }
 
-        Ok(Some(swapchain_image))
+    fn drain_frames(&mut self, remaining_timeout: impl Fn() -> u64) -> Result<(), SwapchainError> {
+        for frame in &mut self.frames {
+            if frame.acquired_image.is_some() {
+                // No graph consumed this acquire. Wait on it in an empty submission before it
+                // can be reused for the replacement swapchain or destroyed during shutdown.
+                debug_assert!(!frame.fence.is_queued());
+                let submit = vk::SubmitInfo::default()
+                    .wait_semaphores(slice::from_ref(&frame.swapchain_acquired))
+                    .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS]);
+
+                Device::with_queue(
+                    &frame.cmd_buf.device,
+                    self.read_only.info.queue_family_index,
+                    self.last_present_queue_index,
+                    |queue| {
+                        frame
+                            .cmd_buf
+                            .queue_submit(queue, &mut frame.fence, &[submit])
+                    },
+                )?;
+                frame.acquired_image = None;
+                self.acquired_count -= 1;
+            }
+
+            if frame.fence.is_queued() {
+                let timeout = remaining_timeout();
+                if timeout == u64::MAX {
+                    frame.fence.wait()?;
+                } else {
+                    // SAFETY: this owner keeps the submitted frame fence alive and externally
+                    // synchronized. Reset runs the fence's completion hooks.
+                    let status = unsafe {
+                        frame.cmd_buf.device.wait_for_fences(
+                            slice::from_ref(&frame.fence.handle),
+                            true,
+                            timeout,
+                        )
+                    };
+                    match status {
+                        Ok(()) => (),
+                        Err(vk::Result::TIMEOUT) => return Err(SwapchainError::Timeout),
+                        Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            return Err(SwapchainError::DeviceLost);
+                        }
+                        Err(
+                            vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                            | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                        ) => {
+                            return Err(DriverError::OutOfMemory.into());
+                        }
+                        Err(_) => return Err(DriverError::Unsupported.into()),
+                    }
+                }
+                frame.fence.reset()?;
+            }
+        }
+
+        Ok(())
     }
 
     fn older_frame_indices(
@@ -306,19 +485,172 @@ impl Graphchain {
     where
         P: Pool<CommandBufferInfo, CommandBuffer> + SubmissionPool,
     {
+        self.present_image_with_status(pool, graph, image_node, queue_index)?
+            .into_untracked()
+    }
+
+    /// Submits the image's graph with the same pacing and retirement as [`Self::present_image`],
+    /// and reports the separate WSI outcome. An outer error means the graph was not submitted.
+    #[profiling::function]
+    pub fn present_image_with_status<P>(
+        &mut self,
+        pool: &mut P,
+        graph: Graph,
+        image_node: SwapchainImageNode,
+        queue_index: u32,
+    ) -> Result<TrackedPresent, GraphchainError>
+    where
+        P: Pool<CommandBufferInfo, CommandBuffer> + SubmissionPool,
+    {
+        self.present_image_impl(
+            pool,
+            graph,
+            image_node,
+            queue_index,
+            false,
+            PresentOptions::default(),
+        )
+    }
+
+    /// Submits the image's graph and reports the separate results of submission and presentation.
+    ///
+    /// The outer error means the graph was not submitted. An `Ok` always carries the query pool,
+    /// even when WSI rejects the present. Use [`Self::wait_for_present`] for pacing; this path does
+    /// not wait for prior presents, and reusing its frame slot waits only for its submitted graph.
+    #[profiling::function]
+    pub fn present_image_tracked<P>(
+        &mut self,
+        pool: &mut P,
+        graph: Graph,
+        image_node: SwapchainImageNode,
+        queue_index: u32,
+    ) -> Result<TrackedPresent, GraphchainError>
+    where
+        P: Pool<CommandBufferInfo, CommandBuffer> + SubmissionPool,
+    {
+        self.present_image_with_options(
+            pool,
+            graph,
+            image_node,
+            queue_index,
+            PresentOptions::default(),
+        )
+    }
+
+    /// Submits and presents an image as in [`Self::present_image_tracked`], with optional
+    /// scheduling, feedback, metering, and low-latency markers.
+    ///
+    /// Settings that the live swapchain cannot honor are ignored.
+    #[profiling::function]
+    pub fn present_image_with_options<P>(
+        &mut self,
+        pool: &mut P,
+        graph: Graph,
+        image_node: SwapchainImageNode,
+        queue_index: u32,
+        options: PresentOptions,
+    ) -> Result<TrackedPresent, GraphchainError>
+    where
+        P: Pool<CommandBufferInfo, CommandBuffer> + SubmissionPool,
+    {
+        self.present_image_impl(pool, graph, image_node, queue_index, true, options)
+    }
+
+    fn present_image_impl<P>(
+        &mut self,
+        pool: &mut P,
+        graph: Graph,
+        image_node: SwapchainImageNode,
+        queue_index: u32,
+        tracked: bool,
+        options: PresentOptions,
+    ) -> Result<TrackedPresent, GraphchainError>
+    where
+        P: Pool<CommandBufferInfo, CommandBuffer> + SubmissionPool,
+    {
         trace!("present_image");
 
         let submission = graph.finalize();
-        let (image_idx, image_sync_info) = {
-            let image = submission.resource(image_node);
+        let image = submission.resource(image_node);
+        if image.generation() != self.swapchain_generation() {
+            return Err(DriverError::InvalidData.into());
+        }
 
-            (image.index as usize, image.sync_info())
+        let image_idx = image.index;
+        let Some(&frame_idx) = self.image_frames.get(image_idx as usize) else {
+            return Err(DriverError::InvalidData.into());
         };
-        let frame_idx = self.image_frames[image_idx];
+        if self.frames[frame_idx].acquired_image != Some(image_idx) {
+            return Err(DriverError::InvalidData.into());
+        }
+
+        let (image, rendered, submission) = self
+            .submit_present_graph(pool, submission, image_node, frame_idx, queue_index)
+            .inspect_err(|_| self.retire_acquired_images())?;
+        self.last_present_queue_index = queue_index;
+        let queue_family_index = self.read_only.info.queue_family_index;
+        let present_info = PresentInfo {
+            image,
+            swapchain: &mut self.read_only.swapchain,
+            wait_semaphores: slice::from_ref(&rendered),
+        };
+        let present = if tracked {
+            Swapchain::queue_present_with_options(
+                queue_family_index,
+                queue_index,
+                present_info,
+                options,
+            )
+        } else {
+            Swapchain::queue_present(queue_family_index, queue_index, [present_info])
+        };
+        let (result, failure) = match present {
+            Ok(results) => (results.first().copied(), None),
+            Err(err) => (err.results.first().copied().flatten(), Some(err.source)),
+        };
+
+        let present_id = if result.is_some_and(PresentResult::queued) {
+            let id = self.read_only.swapchain.queued_present_id(image_idx);
+            // Tracked callers pace with their present IDs. Keep the legacy frame-slot wait for
+            // other callers except in MAILBOX, where a later present may replace this one.
+            if !tracked && self.read_only.swapchain.info.present_mode != vk::PresentModeKHR::MAILBOX
+            {
+                self.frames[frame_idx].pending_present = id;
+            }
+
+            id
+        } else {
+            self.retire_acquired_images();
+
+            None
+        };
+
+        Ok(TrackedPresent {
+            submission,
+            result,
+            present_id,
+            failure,
+        })
+    }
+
+    fn submit_present_graph<P>(
+        &mut self,
+        pool: &mut P,
+        submission: Submission,
+        image_node: SwapchainImageNode,
+        frame_idx: usize,
+        queue_index: u32,
+    ) -> Result<(SwapchainImage, vk::Semaphore, SubmissionQueryPool), GraphchainError>
+    where
+        P: Pool<CommandBufferInfo, CommandBuffer> + SubmissionPool,
+    {
+        let image = submission.resource(image_node);
+        let image_idx = image.index;
+        let image_sync_info = image.sync_info();
         let frame = &mut self.frames[frame_idx];
-        let rendered =
-            self.strategy
-                .rendered_semaphore(&frame.cmd_buf.device, frame_idx, image_idx as u32)?;
+        let rendered = self
+            .rendered
+            .ensure_rendered(&frame.cmd_buf.device, image_idx)?;
 
         frame.cmd_buf.begin(
             &vk::CommandBufferBeginInfo::default()
@@ -457,97 +789,90 @@ impl Graphchain {
         let waits = slice::from_ref(&wait);
         let signals = slice::from_ref(&signal);
         let submit_info = QueueSubmitInfo::queue_submit(waits, signals);
-        recorded.queue_submit(&mut frame.fence, queue_index, submit_info)?;
+        recorded
+            .queue_submit(&mut frame.fence, queue_index, submit_info)
+            .map_err(|err| match err {
+                // The slot fence and submit payload are already valid. vkQueueSubmit reports
+                // device loss as InvalidData.
+                DriverError::InvalidData => GraphchainError::DeviceLost,
+                err => err.into(),
+            })?;
+        frame.acquired_image = None;
+        self.acquired_count -= 1;
+
         let submission_queries = SubmissionQueryPool {
             timestamps: frame.fence.timestamps.clone(),
         };
 
-        // Only mark presentation as pending when the driver actually queued the present.
-        let present_info = PresentInfo {
-            image,
-            swapchain: &mut self.read_only.swapchain,
-            wait_semaphores: slice::from_ref(&rendered),
-        };
+        Ok((image, rendered, submission_queries))
+    }
 
-        let present = Swapchain::queue_present(
-            self.read_only.info.queue_family_index,
-            queue_index,
-            [present_info],
-        );
-        let present_result = match &present {
-            Ok(results) => Some(results.first().copied().expect("missing present result")),
-            Err(err) => err.results.first().copied().flatten(),
-        };
+    /// Waits on a queued present from this swapchain generation, independently of image reuse.
+    ///
+    /// `timeout_ns` is the Vulkan wait timeout in nanoseconds. Zero polls; `u64::MAX` waits
+    /// indefinitely. The result does not provide an exact display timestamp.
+    pub fn wait_for_present(
+        &mut self,
+        present_id: PresentId,
+        timeout_ns: u64,
+    ) -> Result<PresentWaitStatus, GraphchainError> {
+        Ok(self
+            .read_only
+            .swapchain
+            .wait_for_present(present_id, timeout_ns)?)
+    }
 
-        if present_result.is_some_and(PresentResult::suboptimal) {
-            self.recreate_pending = true;
-        }
+    /// Whether the live swapchain has a usable clock for absolute presentation timing.
+    pub fn presentation_timing_supported(&self) -> bool {
+        self.read_only.swapchain.presentation_timing_supported()
+    }
 
-        if let Some(PresentResult::NotQueued(err)) = present_result {
-            match err {
-                PresentError::DeviceLost | PresentError::SurfaceLost => {}
-                PresentError::FullScreenExclusiveModeLost | PresentError::OutOfDate => {
-                    self.recreate_pending = true;
-                }
-            }
-        }
+    /// Drains asynchronous timing feedback for the live generation.
+    ///
+    /// Use [`PresentOptions::collect_timing`] on an untimed present to obtain the first sample.
+    /// A platform may need to present an image before it can calibrate the clock.
+    pub fn past_presentation_timing(
+        &mut self,
+    ) -> Result<Vec<PresentTimingSample>, GraphchainError> {
+        Ok(self.read_only.swapchain.past_presentation_timing()?)
+    }
 
-        if present_result.is_some_and(PresentResult::queued) {
-            self.last_present_queue_index = queue_index;
-            self.strategy.present_image(frame_idx, image_idx as u32);
-        }
+    /// Reads the presentation engine's current refresh period and mode, when known.
+    pub fn presentation_refresh_interval(
+        &self,
+    ) -> Result<Option<PresentationRefresh>, GraphchainError> {
+        Ok(self.read_only.swapchain.presentation_refresh_interval()?)
+    }
 
-        if let Err(err) = present {
-            match err.source {
-                PresentFailure::DeviceLost => return Err(GraphchainError::DeviceLost),
-                PresentFailure::SurfaceLost => return Err(GraphchainError::SurfaceLost),
-                PresentFailure::Driver(err) => return Err(GraphchainError::Driver(err)),
-                PresentFailure::FullScreenExclusiveModeLost | PresentFailure::OutOfDate => {
-                    self.recreate_pending = true;
-                }
-            }
-        }
-
-        Ok(submission_queries)
+    /// Sleeps before the next application-rendered frame when the live swapchain enabled
+    /// NVIDIA low latency. `timeout_ns` bounds the timeline wait.
+    pub fn latency_sleep(&mut self, timeout_ns: u64) -> Result<LatencySleepStatus, GraphchainError> {
+        Ok(self.read_only.swapchain.latency_sleep(timeout_ns)?)
     }
 
     /// Updates the requested information which controls the graphchain.
     ///
-    /// Previously acquired swapchain images should be discarded after calling this function.
+    /// Acquired images must be presented or discarded before recreation. If abandoning an
+    /// acquisition, call [`Self::retire_acquired_images`].
     /// The live effective [`info`](Self::info) field updates [`acquire_timeout`](GraphchainInfo::acquire_timeout)
-    /// immediately. Other fields are updated lazily after the next successful acquire recreates the
-    /// swapchain and reflects the runtime values that were actually selected.
+    /// immediately. Other fields are refreshed on the next ordinary acquire.
     pub fn set_info(&mut self, info: impl Into<GraphchainInfo>) {
         let info = info.into();
         let swapchain_info = info.into_swapchain_info();
-        let recreate = self.requested_info.height != info.height
-            || self.requested_info.clipped != info.clipped
-            || self.requested_info.min_image_count != info.min_image_count
-            || self.requested_info.present_mode != info.present_mode
-            || self.requested_info.composite_alpha != info.composite_alpha
-            || self.requested_info.surface != info.surface
-            || self.requested_info.width != info.width;
-
         self.read_only.swapchain.set_info(swapchain_info);
         self.requested_info = info;
         self.read_only.info.acquire_timeout = info.acquire_timeout;
         self.read_only.info.clipped = info.clipped;
         self.read_only.info.min_image_count = info.min_image_count;
-
-        if recreate {
-            self.recreate_pending = true;
-        }
     }
 
-    fn ensure_frame_count(&mut self) -> Result<(), GraphchainError> {
+    fn ensure_frame_count(&mut self) -> Result<(), DriverError> {
         if self.frames.len() >= self.read_only.info.frame_count {
             return Ok(());
         }
 
         let device = self.read_only.swapchain.surface.device.clone();
-        let mut frames = take(&mut self.frames).into_vec();
-
-        for _ in frames.len()..self.read_only.info.frame_count {
+        for _ in self.frames.len()..self.read_only.info.frame_count {
             let cmd_buf = CommandBuffer::create(
                 &device,
                 CommandBufferInfo::new(self.read_only.info.queue_family_index),
@@ -560,14 +885,14 @@ impl Graphchain {
                 "graphchain acquired semaphore",
             );
 
-            frames.push(FrameSlot {
+            self.frames.push(FrameSlot {
+                acquired_image: None,
                 cmd_buf,
                 fence,
+                pending_present: None,
                 swapchain_acquired,
             });
         }
-
-        self.frames = frames.into_boxed_slice();
 
         Ok(())
     }
@@ -614,16 +939,10 @@ impl Drop for Graphchain {
         };
         let device = frame.cmd_buf.device.clone();
 
-        for frame in &mut self.frames {
-            if frame.fence.is_queued() && frame.fence.wait().is_err() {
-                return;
-            }
-        }
-
-        if self
-            .strategy
-            .retire_pending(&mut self.read_only.swapchain)
-            .is_err()
+        // Best effort at shutdown: if no replacement completed and there are no
+        // swapchain-maintenance present fences, queue idle cannot prove WSI completion.
+        if self.drain_frames(|| u64::MAX).is_err()
+            || self.read_only.swapchain.drain_for_shutdown().is_err()
         {
             return;
         }
@@ -648,7 +967,7 @@ impl Drop for Graphchain {
             }
         }
 
-        self.strategy.destroy(&device);
+        self.rendered.destroy(&device);
     }
 }
 
@@ -742,6 +1061,10 @@ pub struct GraphchainInfo {
     #[builder(default)]
     pub height: u32,
 
+    /// Requests NVIDIA low-latency sleep and markers when supported.
+    #[builder(default)]
+    pub low_latency: bool,
+
     /// The minimum number of presentable images that the application needs.
     #[builder(default = "2")]
     pub min_image_count: u32,
@@ -749,6 +1072,10 @@ pub struct GraphchainInfo {
     /// `vk::PresentModeKHR` determines timing and queueing with which frames are displayed.
     #[builder(default = vk::PresentModeKHR::MAILBOX)]
     pub present_mode: vk::PresentModeKHR,
+
+    /// Requests absolute presentation timing and asynchronous timing feedback when supported.
+    #[builder(default)]
+    pub present_timing: bool,
 
     /// The format and color space of the surface.
     #[builder(default)]
@@ -782,10 +1109,16 @@ pub struct EffectiveGraphchainInfo {
     /// The live swapchain image count.
     pub image_count: usize,
 
+    /// Whether NVIDIA low-latency mode was enabled for the live swapchain.
+    pub low_latency: bool,
+
     min_image_count: u32,
 
     /// `vk::PresentModeKHR` determines timing and queueing with which frames are displayed.
     pub present_mode: vk::PresentModeKHR,
+
+    /// Whether presentation timing was requested when creating the live swapchain.
+    pub present_timing: bool,
 
     /// Queue family selected for graph submission and presentation.
     pub queue_family_index: u32,
@@ -807,8 +1140,10 @@ impl GraphchainInfo {
             composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
             frame_capacity: 4,
             height,
+            low_latency: false,
             min_image_count: 2,
             present_mode: vk::PresentModeKHR::MAILBOX,
+            present_timing: false,
             surface,
             width,
         }
@@ -827,8 +1162,10 @@ impl GraphchainInfo {
             composite_alpha: Some(self.composite_alpha),
             frame_capacity: Some(self.frame_capacity),
             height: Some(self.height),
+            low_latency: Some(self.low_latency),
             min_image_count: Some(self.min_image_count),
             present_mode: Some(self.present_mode),
+            present_timing: Some(self.present_timing),
             surface: Some(self.surface),
             width: Some(self.width),
         }
@@ -861,8 +1198,10 @@ impl EffectiveGraphchainInfo {
             frame_count: _,
             height,
             image_count: _,
+            low_latency,
             min_image_count,
             present_mode,
+            present_timing,
             queue_family_index: _,
             surface,
             width,
@@ -874,8 +1213,10 @@ impl EffectiveGraphchainInfo {
             composite_alpha,
             frame_capacity,
             height,
+            low_latency,
             min_image_count,
             present_mode,
+            present_timing,
             surface,
             width,
         }
@@ -901,8 +1242,10 @@ impl From<GraphchainInfo> for SwapchainInfo {
             .clipped(val.clipped)
             .composite_alpha(val.composite_alpha)
             .height(val.height)
+            .low_latency(val.low_latency)
             .min_image_count(val.min_image_count)
             .present_mode(val.present_mode)
+            .present_timing(val.present_timing)
             .surface(val.surface)
             .width(val.width)
             .build()
@@ -923,319 +1266,13 @@ impl GraphchainInfoBuilder {
     }
 }
 
-enum PresentRetirementStrategy {
-    PresentWait(PresentWait),
-    PerImageSemaphore(PerImageSemaphore),
-}
-
-impl PresentRetirementStrategy {
-    fn for_swapchain(swapchain: &Swapchain) -> Self {
-        // MAILBOX may replace pending presentations. Waiting for each frame slot's
-        // prior present would stall recording even when another image is available.
-        // Per-image semaphores are reusable after that image is acquired again.
-        if swapchain.info.present_mode != vk::PresentModeKHR::MAILBOX
-            && swapchain
-                .surface
-                .device
-                .physical
-                .vk_khr_present_id
-                .is_some()
-            && swapchain
-                .surface
-                .device
-                .physical
-                .vk_khr_present_wait
-                .is_some()
-        {
-            Self::PresentWait(PresentWait::default())
-        } else {
-            Self::PerImageSemaphore(PerImageSemaphore::default())
-        }
-    }
-
-    fn reselect(&mut self, swapchain: &Swapchain) {
-        let next = Self::for_swapchain(swapchain);
-
-        if discriminant(self) == discriminant(&next) {
-            return;
-        }
-
-        // Reset has retired the old swapchain's semaphores; keep them until the
-        // next recreation has finished retiring that swapchain.
-        let retired = match self {
-            Self::PresentWait(strategy) => {
-                debug_assert!(strategy.rendered.is_empty());
-                debug_assert!(strategy.pending_images.is_empty());
-
-                take(&mut strategy.retired)
-            }
-            Self::PerImageSemaphore(strategy) => {
-                debug_assert!(strategy.rendered.is_empty());
-
-                take(&mut strategy.retired)
-            }
-        };
-
-        *self = match next {
-            Self::PresentWait(mut strategy) => {
-                strategy.retired = retired;
-
-                Self::PresentWait(strategy)
-            }
-            Self::PerImageSemaphore(mut strategy) => {
-                strategy.retired = retired;
-
-                Self::PerImageSemaphore(strategy)
-            }
-        };
-    }
-
-    fn prepare_frame(
-        &mut self,
-        device: &Device,
-        swapchain: &mut Swapchain,
-        frame_idx: usize,
-    ) -> Result<(), GraphchainError> {
-        match self {
-            Self::PresentWait(strategy) => strategy.prepare_frame(device, swapchain, frame_idx),
-            Self::PerImageSemaphore(strategy) => {
-                strategy.prepare_frame(device, swapchain, frame_idx)
-            }
-        }
-    }
-
-    fn acquire_image(
-        &mut self,
-        device: &Device,
-        frame_idx: usize,
-        image_idx: u32,
-    ) -> Result<(), DriverError> {
-        match self {
-            Self::PresentWait(strategy) => strategy.acquire_image(device, frame_idx, image_idx),
-            Self::PerImageSemaphore(strategy) => {
-                strategy.acquire_image(device, frame_idx, image_idx)
-            }
-        }
-    }
-
-    fn rendered_semaphore(
-        &mut self,
-        device: &Device,
-        frame_idx: usize,
-        image_idx: u32,
-    ) -> Result<vk::Semaphore, DriverError> {
-        match self {
-            Self::PresentWait(strategy) => {
-                strategy.rendered_semaphore(device, frame_idx, image_idx)
-            }
-            Self::PerImageSemaphore(strategy) => {
-                strategy.rendered_semaphore(device, frame_idx, image_idx)
-            }
-        }
-    }
-
-    fn present_image(&mut self, frame_idx: usize, image_idx: u32) {
-        match self {
-            Self::PresentWait(strategy) => strategy.present_image(frame_idx, image_idx),
-            Self::PerImageSemaphore(strategy) => strategy.present_image(frame_idx, image_idx),
-        }
-    }
-
-    fn retire_pending(&mut self, swapchain: &mut Swapchain) -> Result<(), GraphchainError> {
-        match self {
-            Self::PresentWait(strategy) => strategy.retire_pending(swapchain),
-            Self::PerImageSemaphore(strategy) => strategy.retire_pending(swapchain),
-        }
-    }
-
-    fn reset(&mut self, device: &Device) {
-        match self {
-            Self::PresentWait(strategy) => strategy.reset(device),
-            Self::PerImageSemaphore(strategy) => strategy.reset(device),
-        }
-    }
-
-    fn destroy(&mut self, device: &Device) {
-        match self {
-            Self::PresentWait(strategy) => strategy.destroy(device),
-            Self::PerImageSemaphore(strategy) => strategy.destroy(device),
-        }
-    }
-}
-
-#[derive(Default)]
-struct PresentWait {
-    retired: Vec<vk::Semaphore>,
-    rendered: Vec<Option<vk::Semaphore>>,
-    pending_images: Vec<Option<u32>>,
-}
-
-impl PresentWait {
-    fn prepare_frame(
-        &mut self,
-        _device: &Device,
-        swapchain: &mut Swapchain,
-        frame_idx: usize,
-    ) -> Result<(), GraphchainError> {
-        while self.pending_images.len() <= frame_idx {
-            self.pending_images.push(None);
-        }
-
-        if let Some(image_idx) = self.pending_images[frame_idx].take() {
-            unsafe {
-                match swapchain.wait_for_present_image(image_idx, u64::MAX) {
-                    Ok(()) => {}
-                    Err(SwapchainError::DeviceLost) => {
-                        return Err(GraphchainError::DeviceLost);
-                    }
-                    Err(SwapchainError::Driver(err)) => {
-                        return Err(GraphchainError::Driver(err));
-                    }
-                    Err(SwapchainError::FullScreenExclusiveModeLost) => {}
-                    Err(SwapchainError::NotReady | SwapchainError::Timeout) => {
-                        return Err(GraphchainError::Driver(DriverError::Unsupported));
-                    }
-                    Err(SwapchainError::SurfaceLost) => {
-                        return Err(GraphchainError::SurfaceLost);
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn acquire_image(
-        &mut self,
-        device: &Device,
-        _frame_idx: usize,
-        image_idx: u32,
-    ) -> Result<(), DriverError> {
-        self.ensure_rendered(device, image_idx).map(|_| ())
-    }
-
-    fn rendered_semaphore(
-        &mut self,
-        device: &Device,
-        _frame_idx: usize,
-        image_idx: u32,
-    ) -> Result<vk::Semaphore, DriverError> {
-        self.ensure_rendered(device, image_idx)
-    }
-
-    fn ensure_rendered(
-        &mut self,
-        device: &Device,
-        image_idx: u32,
-    ) -> Result<vk::Semaphore, DriverError> {
-        while self.rendered.len() <= image_idx as usize {
-            self.rendered.push(None);
-        }
-
-        if self.rendered[image_idx as usize].is_none() {
-            let semaphore = Device::create_semaphore(device)?;
-            Device::try_set_debug_utils_object_name(
-                device,
-                semaphore,
-                "graphchain present-wait per-image rendered semaphore",
-            );
-
-            self.rendered[image_idx as usize] = Some(semaphore);
-        }
-
-        Ok(self.rendered[image_idx as usize].expect("missing rendered semaphore"))
-    }
-
-    fn present_image(&mut self, frame_idx: usize, image_idx: u32) {
-        while self.pending_images.len() <= frame_idx {
-            self.pending_images.push(None);
-        }
-
-        self.pending_images[frame_idx] = Some(image_idx);
-    }
-
-    fn retire_pending(&mut self, swapchain: &mut Swapchain) -> Result<(), GraphchainError> {
-        for image_idx in self.pending_images.drain(..).flatten() {
-            unsafe {
-                match swapchain.wait_for_present_image(image_idx, u64::MAX) {
-                    Ok(()) | Err(SwapchainError::FullScreenExclusiveModeLost) => {}
-                    Err(SwapchainError::DeviceLost) => return Err(GraphchainError::DeviceLost),
-                    Err(SwapchainError::Driver(err)) => return Err(GraphchainError::Driver(err)),
-                    Err(SwapchainError::NotReady | SwapchainError::Timeout) => {
-                        return Err(GraphchainError::Driver(DriverError::Unsupported));
-                    }
-                    Err(SwapchainError::SurfaceLost) => return Err(GraphchainError::SurfaceLost),
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn reset(&mut self, device: &Device) {
-        self.destroy_retired(device);
-        self.pending_images.clear();
-        self.retired.extend(self.rendered.drain(..).flatten());
-    }
-
-    fn destroy(&mut self, device: &Device) {
-        self.destroy_retired(device);
-
-        for semaphore in self
-            .rendered
-            .drain(..)
-            .flatten()
-            .chain(self.retired.drain(..))
-        {
-            unsafe {
-                device.destroy_semaphore(semaphore, None);
-            }
-        }
-    }
-
-    fn destroy_retired(&mut self, device: &Device) {
-        for semaphore in self.retired.drain(..) {
-            unsafe {
-                device.destroy_semaphore(semaphore, None);
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 struct PerImageSemaphore {
-    retired: Vec<vk::Semaphore>,
+    retired: Vec<(SwapchainGeneration, Vec<Option<vk::Semaphore>>)>,
     rendered: Vec<Option<vk::Semaphore>>,
 }
 
 impl PerImageSemaphore {
-    fn prepare_frame(
-        &mut self,
-        _device: &Device,
-        _swapchain: &mut Swapchain,
-        _frame_idx: usize,
-    ) -> Result<(), GraphchainError> {
-        Ok(())
-    }
-
-    fn acquire_image(
-        &mut self,
-        device: &Device,
-        _frame_idx: usize,
-        image_idx: u32,
-    ) -> Result<(), DriverError> {
-        self.ensure_rendered(device, image_idx).map(|_| ())
-    }
-
-    fn rendered_semaphore(
-        &mut self,
-        device: &Device,
-        _frame_idx: usize,
-        image_idx: u32,
-    ) -> Result<vk::Semaphore, DriverError> {
-        self.ensure_rendered(device, image_idx)
-    }
-
     fn ensure_rendered(
         &mut self,
         device: &Device,
@@ -1259,59 +1296,104 @@ impl PerImageSemaphore {
         Ok(self.rendered[image_idx as usize].expect("missing rendered semaphore"))
     }
 
-    fn present_image(&mut self, _frame_idx: usize, _image_idx: u32) {}
-
-    fn retire_pending(&mut self, _swapchain: &mut Swapchain) -> Result<(), GraphchainError> {
-        Ok(())
-    }
-
-    fn reset(&mut self, device: &Device) {
-        self.destroy_retired(device);
-        self.retired.extend(self.rendered.drain(..).flatten());
-    }
-
-    fn destroy(&mut self, device: &Device) {
-        self.destroy_retired(device);
-
-        for semaphore in self
-            .rendered
-            .drain(..)
-            .flatten()
-            .chain(self.retired.drain(..))
-        {
-            unsafe {
-                device.destroy_semaphore(semaphore, None);
-            }
+    fn retire(&mut self, generation: SwapchainGeneration) {
+        if !self.rendered.is_empty() {
+            self.retired
+                .push((generation, std::mem::take(&mut self.rendered)));
         }
     }
 
-    fn destroy_retired(&mut self, device: &Device) {
-        for semaphore in self.retired.drain(..) {
-            unsafe {
-                device.destroy_semaphore(semaphore, None);
+    fn collect_retired(&mut self, swapchain: &Swapchain) {
+        self.retired.retain_mut(|(generation, semaphores)| {
+            if swapchain.retains_retired_generation(*generation) {
+                true
+            } else {
+                Self::destroy_all(&swapchain.surface.device, semaphores);
+                false
             }
+        });
+    }
+
+    fn destroy(&mut self, device: &Device) {
+        for (_, mut semaphores) in self.retired.drain(..) {
+            Self::destroy_all(device, &mut semaphores);
+        }
+        Self::destroy_all(device, &mut self.rendered);
+    }
+
+    fn destroy_all(device: &Device, semaphores: &mut Vec<Option<vk::Semaphore>>) {
+        for semaphore in semaphores.drain(..).flatten() {
+            unsafe { device.destroy_semaphore(semaphore, None) };
         }
     }
 }
 
 struct FrameSlot {
+    acquired_image: Option<u32>,
     cmd_buf: CommandBuffer,
     fence: Fence,
+    pending_present: Option<PresentId>,
     swapchain_acquired: vk::Semaphore,
 }
 
-/// Query result proxies for graph work submitted by [`Graphchain::present_image`].
+/// Query result proxies for graph work submitted by the graphchain.
 ///
 /// These handles are detached from the frame slot when it is reused. Timestamp completion is
 /// reported after `Graphchain` observes the submitted frame fence signal.
 ///
-/// This does not describe presentation status; presentation failures are reported through
-/// [`GraphchainError`].
+/// For presentation status, use [`Graphchain::present_image_with_status`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SubmissionQueryPool {
     /// Timestamp query results for the submitted work.
     pub timestamps: TimestampQueryPool,
+}
+
+/// A successfully submitted graph and the outcome of its separate WSI present request.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TrackedPresent {
+    /// Query result proxies for the submitted graph.
+    pub submission: SubmissionQueryPool,
+
+    /// Whether the image was accepted for presentation, if an image-level result is known.
+    pub result: Option<PresentResult>,
+
+    /// ID of this accepted present, when used for present-wait or timing feedback.
+    pub present_id: Option<PresentId>,
+
+    /// Failure reported by the presentation call, which may precede an image-level result.
+    pub failure: Option<PresentFailure>,
+}
+
+impl TrackedPresent {
+    /// Whether WSI accepted the image for presentation.
+    pub fn queued(&self) -> bool {
+        self.result.is_some_and(PresentResult::queued)
+    }
+
+    /// Returns failures that the legacy presenter reports as errors. Out-of-date and exclusive
+    /// ownership loss are recoverable via swapchain recreation.
+    pub fn presentation_error(&self) -> Option<GraphchainError> {
+        Self::map_presentation_failure(self.failure)
+    }
+
+    fn map_presentation_failure(failure: Option<PresentFailure>) -> Option<GraphchainError> {
+        match failure {
+            Some(PresentFailure::DeviceLost) => Some(GraphchainError::DeviceLost),
+            Some(PresentFailure::SurfaceLost) => Some(GraphchainError::SurfaceLost),
+            Some(PresentFailure::Driver(err)) => Some(GraphchainError::Driver(err)),
+            Some(PresentFailure::FullScreenExclusiveModeLost | PresentFailure::OutOfDate)
+            | None => None,
+        }
+    }
+
+    fn into_untracked(self) -> Result<SubmissionQueryPool, GraphchainError> {
+        match self.presentation_error() {
+            Some(error) => Err(error),
+            None => Ok(self.submission),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1321,6 +1403,205 @@ mod test {
     type Info = GraphchainInfo;
     type Builder = GraphchainInfoBuilder;
     type Effective = EffectiveGraphchainInfo;
+
+    #[test]
+    fn presentation_error_preserves_legacy_result_mapping() {
+        use TrackedPresent as Present;
+
+        assert!(Present::map_presentation_failure(None).is_none());
+        assert!(Present::map_presentation_failure(Some(PresentFailure::OutOfDate)).is_none());
+        assert!(
+            Present::map_presentation_failure(Some(PresentFailure::FullScreenExclusiveModeLost))
+                .is_none()
+        );
+        assert!(matches!(
+            Present::map_presentation_failure(Some(PresentFailure::SurfaceLost)),
+            Some(GraphchainError::SurfaceLost)
+        ));
+        assert!(matches!(
+            Present::map_presentation_failure(Some(PresentFailure::DeviceLost)),
+            Some(GraphchainError::DeviceLost)
+        ));
+        assert!(matches!(
+            Present::map_presentation_failure(Some(PresentFailure::Driver(
+                DriverError::OutOfMemory
+            ))),
+            Some(GraphchainError::Driver(DriverError::OutOfMemory))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Wayland, Vulkan validation layers, present-wait, and a spare image"]
+    fn fifo_pair_holds_both_images_and_retires_unused_acquire() -> Result<(), Box<dyn Error>> {
+        use {
+            vk_graph::{
+                driver::{device::DeviceInfoBuilder, instance::Instance},
+                pool::hash::HashPool,
+            },
+            winit::{
+                application::ApplicationHandler,
+                dpi::PhysicalSize,
+                event::WindowEvent,
+                event_loop::{ActiveEventLoop, EventLoop},
+                platform::wayland::EventLoopBuilderExtWayland as _,
+                window::{Window, WindowId},
+            },
+        };
+
+        const TIMEOUT_NS: u64 = 1_000_000_000;
+
+        fn run_pair(event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
+            let window = event_loop.create_window(
+                Window::default_attributes()
+                    .with_title("vk-graph FIFO pair test")
+                    .with_inner_size(PhysicalSize::new(160, 120)),
+            )?;
+            let device =
+                Device::try_from_display(&window, DeviceInfoBuilder::default().debug(true))?;
+            let validation = Instance::validation_report(&device.physical.instance)
+                .expect("Vulkan validation report");
+            let surface = Surface::create(&device, &window, &window)?;
+            let format = Surface::linear_or_default(&surface.formats()?);
+            let min_image_count = (surface.capabilities()?.min_image_count + 1).max(3);
+            let mut graphchain = Graphchain::new(
+                surface,
+                GraphchainInfo::new(160, 120, format)
+                    .into_builder()
+                    .present_mode(vk::PresentModeKHR::FIFO)
+                    .min_image_count(min_image_count)
+                    .acquire_timeout(TIMEOUT_NS),
+            )?;
+            let mut pool = HashPool::new(&device);
+            let mut present = |graphchain: &mut Graphchain, image, color| {
+                let mut graph = Graph::default();
+                let image = graph.bind_resource(image);
+                graph.clear_color_image(image, color);
+                window.pre_present_notify();
+
+                graphchain.present_image_tracked(&mut pool, graph, image, 0)
+            };
+
+            let generation = graphchain.swapchain_generation();
+            let first = graphchain.acquire_next_image()?.expect("first image");
+            let first_slot = graphchain.frame_idx;
+            assert!(graphchain.can_acquire_second_image(generation)?);
+            assert!(
+                graphchain
+                    .acquire_next_image_same_generation(generation, u64::MAX)
+                    .is_err()
+            );
+            assert_eq!(graphchain.frame_idx, first_slot);
+            let second = graphchain
+                .acquire_next_image_same_generation(generation, TIMEOUT_NS)?
+                .expect("second image");
+            assert_ne!(first.index, second.index);
+            assert_eq!(first.generation(), second.generation());
+            let second_slot = graphchain.frame_idx;
+            assert!(
+                graphchain
+                    .acquire_next_image_same_generation(generation, 0)?
+                    .is_none()
+            );
+            assert_eq!(graphchain.frame_idx, second_slot);
+
+            let generated = present(&mut graphchain, first, [0.0, 1.0, 0.0, 1.0])?;
+            assert_eq!(generated.result, Some(PresentResult::QueuedOptimal));
+            let generated = generated.present_id.expect("generated ID");
+            let real = present(&mut graphchain, second, [1.0, 0.0, 0.0, 1.0])?;
+            assert_eq!(real.result, Some(PresentResult::QueuedOptimal));
+            let real = real.present_id.expect("real ID");
+            assert!(generated.get() < real.get());
+            assert_eq!(
+                graphchain.wait_for_present(real, TIMEOUT_NS)?,
+                PresentWaitStatus::Complete
+            );
+
+            let first = graphchain
+                .acquire_next_image()?
+                .expect("acquire after pair");
+            assert_eq!(graphchain.swapchain_generation(), generation);
+            let unused = graphchain
+                .acquire_next_image_same_generation(generation, TIMEOUT_NS)?
+                .expect("reserve before abandonment");
+            assert!(present(&mut graphchain, first, [1.0, 0.0, 0.0, 1.0])?.queued());
+            drop(unused);
+            graphchain.retire_acquired_images();
+            assert!(
+                graphchain
+                    .acquire_next_image_same_generation(generation, 0)?
+                    .is_none()
+            );
+            let acquired = graphchain
+                .acquire_next_image()?
+                .expect("acquire after retirement");
+            let replacement = acquired.generation();
+            assert_ne!(replacement, generation);
+            assert_eq!(
+                graphchain.wait_for_present(real, 0)?,
+                PresentWaitStatus::OutOfDate
+            );
+            assert!(graphchain.swapchain.retains_retired_generation(generation));
+            let presented = present(&mut graphchain, acquired, [1.0, 0.0, 0.0, 1.0])?;
+            assert_eq!(presented.result, Some(PresentResult::QueuedOptimal));
+            assert!(graphchain.swapchain.retains_retired_generation(generation));
+            graphchain.retire_acquired_images();
+
+            let mut acquired = graphchain
+                .acquire_next_image()?
+                .expect("acquire after consecutive retirement");
+            assert_ne!(acquired.generation(), replacement);
+            assert!(graphchain.swapchain.retains_retired_generation(generation));
+            assert!(graphchain.swapchain.retains_retired_generation(replacement));
+            assert_eq!(graphchain.rendered.retired.len(), 2);
+
+            // Present enough images to reacquire one that WSI has already processed. Replacing
+            // the live handle or merely queuing a present on it must not release the old pair.
+            for _ in 0..4 * graphchain.info.image_count {
+                let presented = present(&mut graphchain, acquired, [1.0, 0.0, 0.0, 1.0])?;
+                assert_eq!(presented.result, Some(PresentResult::QueuedOptimal));
+                let id = presented.present_id.expect("replacement present ID");
+                assert_eq!(
+                    graphchain.wait_for_present(id, TIMEOUT_NS)?,
+                    PresentWaitStatus::Complete
+                );
+                acquired = graphchain
+                    .acquire_next_image()?
+                    .expect("replacement acquire");
+                if !graphchain.swapchain.retains_retired_generation(generation) {
+                    break;
+                }
+            }
+            assert!(!graphchain.swapchain.retains_retired_generation(generation));
+            assert!(!graphchain.swapchain.retains_retired_generation(replacement));
+            assert!(graphchain.rendered.retired.is_empty());
+            drop(acquired);
+            drop(graphchain);
+            drop(pool);
+            drop(device);
+            assert!(validation.errors().is_empty(), "{:#?}", validation.errors());
+
+            Ok(())
+        }
+
+        #[derive(Default)]
+        struct TestApp(Option<Result<(), Box<dyn Error>>>);
+
+        impl ApplicationHandler for TestApp {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                self.0 = Some(run_pair(event_loop));
+                event_loop.exit();
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+
+        let mut builder = EventLoop::builder();
+        builder.with_wayland().with_any_thread(true);
+        let mut test_app = TestApp::default();
+        builder.build()?.run_app(&mut test_app)?;
+        test_app.0.expect("Wayland event loop did not resume")
+    }
 
     #[test]
     fn older_frame_indices_exclude_recent_slots() {
@@ -1345,8 +1626,10 @@ mod test {
             composite_alpha: vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
             frame_capacity: 6,
             height: 123,
+            low_latency: true,
             min_image_count: 3,
             present_mode: vk::PresentModeKHR::FIFO,
+            present_timing: true,
             surface: vk::SurfaceFormatKHR::default()
                 .format(vk::Format::B8G8R8A8_UNORM)
                 .color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR),
@@ -1366,8 +1649,10 @@ mod test {
                 composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
                 frame_capacity: 4,
                 height: 0,
+                low_latency: false,
                 min_image_count: 2,
                 present_mode: vk::PresentModeKHR::MAILBOX,
+                present_timing: false,
                 surface: vk::SurfaceFormatKHR::default(),
                 width: 0,
             }
@@ -1384,8 +1669,10 @@ mod test {
             frame_count: 8,
             height: 123,
             image_count: 7,
+            low_latency: true,
             min_image_count: 3,
             present_mode: vk::PresentModeKHR::FIFO,
+            present_timing: true,
             queue_family_index: 2,
             surface: vk::SurfaceFormatKHR::default()
                 .format(vk::Format::B8G8R8A8_UNORM)
@@ -1401,8 +1688,10 @@ mod test {
                 composite_alpha: vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
                 frame_capacity: 6,
                 height: 123,
+                low_latency: true,
                 min_image_count: 3,
                 present_mode: vk::PresentModeKHR::FIFO,
+                present_timing: true,
                 surface: vk::SurfaceFormatKHR::default()
                     .format(vk::Format::B8G8R8A8_UNORM)
                     .color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR),

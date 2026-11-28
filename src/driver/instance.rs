@@ -147,6 +147,9 @@ pub struct Instance {
     #[readonly]
     pub(self) inner: Arc<InstanceInner>,
 
+    #[readonly]
+    pub(crate) khr_get_surface_capabilities2: bool,
+
     /// True if `VK_KHR_surface` is enabled on this instance.
     ///
     /// _Note:_ This field is read-only.
@@ -234,6 +237,22 @@ impl Instance {
         }
 
         let khr_surface = extension_names.contains(&khr::surface::NAME);
+        if khr_surface
+            && !extension_names.contains(khr::get_surface_capabilities2::NAME)
+            && unsafe { entry.enumerate_instance_extension_properties(None) }.is_ok_and(
+                |extensions| {
+                    extensions.iter().any(|extension| {
+                        extension
+                            .extension_name_as_c_str()
+                            .is_ok_and(|name| name == khr::get_surface_capabilities2::NAME)
+                    })
+                },
+            )
+        {
+            extension_names.insert(khr::get_surface_capabilities2::NAME);
+        }
+        let khr_get_surface_capabilities2 =
+            extension_names.contains(khr::get_surface_capabilities2::NAME);
 
         let extension_name_ptrs = extension_names
             .iter()
@@ -378,6 +397,7 @@ impl Instance {
             read_only: ReadOnlyInstance {
                 info,
                 inner: Arc::new(inner),
+                khr_get_surface_capabilities2,
                 khr_surface,
             },
         })
@@ -444,6 +464,14 @@ impl Instance {
                 DriverError::Unsupported
             })?;
         let khr_surface = Self::has_vk_khr_surface(&entry, instance);
+        let khr_get_surface_capabilities2 = khr_surface
+            && unsafe {
+                entry.get_instance_proc_addr(
+                    instance,
+                    c"vkGetPhysicalDeviceSurfaceCapabilities2KHR".as_ptr(),
+                )
+            }
+            .is_some();
 
         let instance = unsafe { ash::Instance::load(entry.static_fn(), instance) };
 
@@ -462,6 +490,7 @@ impl Instance {
                     #[cfg(test)]
                     disposal: DisposalTracker::default(),
                 }),
+                khr_get_surface_capabilities2,
                 khr_surface,
             },
         })
@@ -748,6 +777,7 @@ impl Clone for Instance {
             read_only: ReadOnlyInstance {
                 info: self.info,
                 inner: self.inner.clone(),
+                khr_get_surface_capabilities2: self.khr_get_surface_capabilities2,
                 khr_surface: self.khr_surface,
             },
         }
@@ -1324,6 +1354,7 @@ mod test {
                             instance_created: true,
                             validation_report: report,
                         }),
+                        khr_get_surface_capabilities2: false,
                         khr_surface: false,
                     },
                 }

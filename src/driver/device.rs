@@ -6,8 +6,9 @@ use {
         fence::{FencePayloads, drop_fence_payloads},
         instance::{ApiVersion, Instance, InstanceInfoBuilder},
         physical_device::PhysicalDevice,
+        wsi,
     },
-    ash::{ext, khr, vk},
+    ash::{ext, khr, nv, vk},
     derive_builder::Builder,
     gpu_allocator::{
         AllocatorDebugSettings,
@@ -1081,6 +1082,17 @@ impl Device {
             .vk_khr_present_wait
             .is_some()
             .then(|| khr::present_wait::Device::new(&physical_device.instance, &device));
+        let vk_khr_present_wait2 = physical_device
+            .vk_khr_present_wait2
+            .then(|| wsi::load_present_wait2(&physical_device.instance, &device))
+            .flatten();
+        let vk_ext_present_timing = physical_device
+            .vk_ext_present_timing
+            .then(|| wsi::TimingFunctions::load(&physical_device.instance, &device))
+            .flatten();
+        let vk_nv_low_latency2 = physical_device
+            .vk_nv_low_latency2
+            .then(|| nv::low_latency2::Device::new(&physical_device.instance, &device));
         let vk_khr_surface = physical_device.vk_khr_swapchain.then(|| {
             let entry = Instance::entry(&physical_device.instance);
             khr::surface::Instance::new(entry, &physical_device.instance)
@@ -1122,13 +1134,16 @@ impl Device {
                     fence_cleanup_enabled: AtomicBool::new(false),
                     vk_ext_debug_utils,
                     vk_ext_opacity_micromap,
+                    vk_ext_present_timing,
                     vk_ext_private_data,
                     vk_khr_acceleration_structure,
                     vk_khr_present_wait,
+                    vk_khr_present_wait2,
                     vk_khr_ray_tracing_pipeline,
                     vk_khr_surface,
                     vk_khr_swapchain,
                     vk_khr_synchronization2,
+                    vk_nv_low_latency2,
                     private_data_slot: vk_ext_private_data_slot,
                     private_data_name_id: AtomicU64::new(0),
                     private_data_metadata: Mutex::new(Default::default()),
@@ -1138,6 +1153,18 @@ impl Device {
                 physical: Box::new(physical_device),
             },
         })
+    }
+
+    pub(crate) fn presentation_timing(this: &Self) -> Option<&wsi::TimingFunctions> {
+        this.inner.vk_ext_present_timing.as_ref()
+    }
+
+    pub(crate) fn present_wait2(this: &Self) -> Option<wsi::raw::PFN_vkWaitForPresent2KHR> {
+        this.inner.vk_khr_present_wait2
+    }
+
+    pub(crate) fn low_latency(this: &Self) -> Option<&nv::low_latency2::Device> {
+        this.inner.vk_nv_low_latency2.as_ref()
     }
 
     pub(crate) fn try_clear_private_data_object_name<T>(
@@ -1458,13 +1485,16 @@ struct DeviceInner {
     fence_cleanup_enabled: AtomicBool,
     vk_ext_debug_utils: Option<ext::debug_utils::Device>,
     vk_ext_opacity_micromap: Option<ext::opacity_micromap::Device>,
+    vk_ext_present_timing: Option<wsi::TimingFunctions>,
     vk_ext_private_data: Option<ext::private_data::Device>,
     vk_khr_acceleration_structure: Option<khr::acceleration_structure::Device>,
     vk_khr_present_wait: Option<khr::present_wait::Device>,
+    vk_khr_present_wait2: Option<wsi::raw::PFN_vkWaitForPresent2KHR>,
     vk_khr_ray_tracing_pipeline: Option<khr::ray_tracing_pipeline::Device>,
     vk_khr_surface: Option<khr::surface::Instance>,
     vk_khr_swapchain: Option<khr::swapchain::Device>,
     vk_khr_synchronization2: Option<khr::synchronization2::Device>,
+    vk_nv_low_latency2: Option<nv::low_latency2::Device>,
     private_data_slot: Option<vk::PrivateDataSlot>,
     private_data_name_id: AtomicU64,
     private_data_metadata: Mutex<PrivateDataMetadata>,

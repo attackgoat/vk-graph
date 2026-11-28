@@ -65,6 +65,7 @@ pub mod shader;
 pub mod surface;
 pub mod swapchain;
 pub mod sync;
+mod wsi;
 
 pub(crate) mod query_pool;
 

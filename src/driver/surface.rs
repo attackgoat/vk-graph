@@ -1,8 +1,14 @@
 //! Native platform window surface types.
 
 use {
-    super::{DriverError, device::Device, instance::Instance},
-    ash::vk,
+    super::{
+        DriverError,
+        device::Device,
+        instance::Instance,
+        swapchain::FIFO_LATEST_READY,
+        wsi::{self, raw},
+    },
+    ash::{khr, vk},
     ash_window::create_surface,
     log::warn,
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
@@ -11,6 +17,41 @@ use {
         thread::panicking,
     },
 };
+
+/// Presentation features usable on a particular surface by this device.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PresentationCapabilities {
+    /// Whether present IDs can be waited on, using wait2 where supported by the surface.
+    pub present_wait: bool,
+
+    /// Whether the surface advertises absolute targets and first-pixel timing feedback.
+    ///
+    /// Check the live swapchain separately for a usable clock domain and present mode.
+    pub present_timing: bool,
+
+    /// Whether the device enables `VK_NV_present_metering`. It has no surface query.
+    pub present_metering: bool,
+
+    /// Whether the surface advertises a present mode optimized for `VK_NV_low_latency2`.
+    pub low_latency: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SurfacePresentation {
+    pub id2: bool,
+    pub wait2: bool,
+    pub timing_stages: raw::PresentStageFlagsEXT,
+    pub latency_modes: Vec<vk::PresentModeKHR>,
+}
+
+impl SurfacePresentation {
+    pub fn supports_timing(&self) -> bool {
+        self.timing_stages.intersects(
+            raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE
+                | raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT,
+        )
+    }
+}
 
 /// Smart pointer handle to a [`vk::SurfaceKHR`] object.
 ///
@@ -182,17 +223,135 @@ impl Surface {
     ///
     /// See [`vkGetPhysicalDeviceSurfacePresentModesKHR`](https://registry.khronos.org/vulkan/specs/latest/man/html/vkGetPhysicalDeviceSurfacePresentModesKHR.html).
     pub fn present_modes(&self) -> Result<Vec<vk::PresentModeKHR>, DriverError> {
+        self.present_modes_vk().map_err(|err| {
+            warn!("unable to get present modes: {err}");
+
+            DriverError::Unsupported
+        })
+    }
+
+    pub(crate) fn present_modes_vk(&self) -> Result<Vec<vk::PresentModeKHR>, vk::Result> {
         let khr_surface = Device::expect_vk_khr_surface(&self.device);
+        let physical = &self.device.physical;
+        let mut modes = unsafe {
+            khr_surface.get_physical_device_surface_present_modes(physical.handle, self.handle)?
+        };
+
+        if !physical.vk_khr_present_mode_fifo_latest_ready {
+            modes.retain(|&mode| mode != FIFO_LATEST_READY);
+        }
+
+        Ok(modes)
+    }
+
+    /// Queries this surface for support of optional presentation features.
+    pub fn presentation_capabilities(&self) -> Result<PresentationCapabilities, DriverError> {
+        let support = self.presentation_support(true, true).map_err(|err| {
+            warn!("unable to get surface presentation capabilities: {err}");
+
+            match err {
+                vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
+                    DriverError::OutOfMemory
+                }
+                vk::Result::ERROR_SURFACE_LOST_KHR => DriverError::InvalidData,
+                _ => DriverError::Unsupported,
+            }
+        })?;
+        let physical = &self.device.physical;
+
+        Ok(PresentationCapabilities {
+            present_wait: support.wait2 || physical.vk_khr_present_wait.is_some(),
+            present_timing: support.supports_timing(),
+            present_metering: physical.vk_nv_present_metering,
+            low_latency: !support.latency_modes.is_empty(),
+        })
+    }
+
+    pub(crate) fn presentation_support(
+        &self,
+        timing: bool,
+        low_latency: bool,
+    ) -> Result<SurfacePresentation, vk::Result> {
+        let physical = &self.device.physical;
+        let query_timing = timing && Device::presentation_timing(&self.device).is_some();
+        let query_latency = low_latency && physical.vk_nv_low_latency2;
+        let query_wait2 = Device::present_wait2(&self.device).is_some();
+        if !query_wait2 && !query_timing && !query_latency {
+            return Ok(SurfacePresentation::default());
+        }
+
+        let loader = khr::get_surface_capabilities2::Instance::new(
+            Instance::entry(&physical.instance),
+            &physical.instance,
+        );
+        let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.handle);
+        let mut id2 = raw::SurfaceCapabilitiesPresentId2KHR::default();
+        let mut wait2 = raw::SurfaceCapabilitiesPresentWait2KHR::default();
+        let mut timing = raw::PresentTimingSurfaceCapabilitiesEXT::default();
+        let mut latency = vk::LatencySurfaceCapabilitiesNV::default();
+        let mut capabilities = vk::SurfaceCapabilities2KHR::default();
+
+        if physical.vk_khr_present_id2 {
+            wsi::push_next!(capabilities, id2);
+        }
+
+        if query_wait2 {
+            wsi::push_next!(capabilities, wait2);
+        }
+
+        if query_timing {
+            wsi::push_next!(capabilities, timing);
+        }
+
+        if query_latency {
+            capabilities = capabilities.push_next(&mut latency);
+        }
 
         unsafe {
-            khr_surface
-                .get_physical_device_surface_present_modes(self.device.physical.handle, self.handle)
-                .map_err(|err| {
-                    warn!("unable to get present modes: {err}");
-
-                    DriverError::Unsupported
-                })
+            loader.get_physical_device_surface_capabilities2(
+                physical.handle,
+                &info,
+                &mut capabilities,
+            )?;
         }
+
+        let id2 = id2.present_id2_supported == vk::TRUE;
+        let wait2 = id2 && wait2.present_wait2_supported == vk::TRUE;
+        let timing_stages = if id2
+            && timing.present_timing_supported == vk::TRUE
+            && timing.present_at_absolute_time_supported == vk::TRUE
+        {
+            timing.present_stage_queries
+        } else {
+            raw::PresentStageFlagsEXT::empty()
+        };
+        let mut latency_modes = vec![vk::PresentModeKHR::FIFO; latency.present_mode_count as usize];
+        if !latency_modes.is_empty() {
+            let mut latency = vk::LatencySurfaceCapabilitiesNV {
+                present_mode_count: latency_modes.len() as u32,
+                p_present_modes: latency_modes.as_mut_ptr(),
+                ..Default::default()
+            };
+            let mut capabilities = vk::SurfaceCapabilities2KHR::default().push_next(&mut latency);
+            unsafe {
+                loader.get_physical_device_surface_capabilities2(
+                    physical.handle,
+                    &info,
+                    &mut capabilities,
+                )?;
+            }
+            latency_modes.truncate(latency.present_mode_count as usize);
+            if !physical.vk_khr_present_mode_fifo_latest_ready {
+                latency_modes.retain(|&mode| mode != FIFO_LATEST_READY);
+            }
+        }
+
+        Ok(SurfacePresentation {
+            id2,
+            wait2,
+            timing_stages,
+            latency_modes,
+        })
     }
 
     /// Helper function to automatically select the best sRGB format, if one is available.

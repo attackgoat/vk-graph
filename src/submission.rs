@@ -6690,6 +6690,7 @@ impl Submission {
                 acquired_resource_sets,
                 |access| match resource_sets.get(access.resource_set_idx) {
                     ResourceSet::AccelerationStructure(resource_set) => {
+                        profiling::scope!("Acceleration structure set acquisition");
                         let ResourceSetAccessType::AccelerationStructure(_) = access.access_type
                         else {
                             unreachable!("acceleration structure set access type mismatch")

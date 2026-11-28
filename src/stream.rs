@@ -56,11 +56,11 @@
 
 use {
     crate::{
-        AnyResource, Graph, Node, Resource, ResourceMap, ResourceNode,
+        AnyResource, Graph, Node, Resource, ResourceMap, ResourceNode, ResourceSetAccess,
         cmd::{
             AttachmentIndex, Binding, ClearColorValue, Command, CommandRef, ComputeCommandRef,
             GraphicsCommandRef, LoadOp, PipelineCommand, RayTracingCommandRef, ResourceAccess,
-            StoreOp, Subresource, SubresourceRange, ViewInfo,
+            StoreOp, Subresource, SubresourceAccess, SubresourceRange, ViewInfo,
         },
         driver::{
             DriverError,
@@ -211,7 +211,7 @@ impl CommandStream<()> {
                 arg_nodes: stream.arg_nodes.into_boxed_slice(),
                 args: stream.args.into_boxed_slice(),
                 node_args: node_args.into_boxed_slice(),
-                prepared: false,
+                dependencies: None,
                 submission: Mutex::new(submission),
                 recordings: Mutex::new(Vec::new()),
                 value_count: stream.value_count,
@@ -293,7 +293,10 @@ impl<A> CommandStreamDraft<A> {
             .get_mut()
             .expect("poisoned command stream submission");
         submission.prepare_command_stream(pool)?;
-        self.inner.prepared = true;
+        self.inner.dependencies = Some(PreparedStreamDependencies::new(
+            submission.graph(),
+            &self.inner.node_args,
+        ));
 
         Ok(self.into_stream())
     }
@@ -315,7 +318,7 @@ pub(crate) struct CommandStreamInner {
     pub(crate) arg_nodes: Box<[usize]>,
     pub(crate) args: Box<[StreamArgData]>,
     node_args: Box<[Option<usize>]>,
-    pub(crate) prepared: bool,
+    dependencies: Option<PreparedStreamDependencies>,
     pub(crate) submission: Mutex<Submission>,
     recordings: Mutex<Vec<Arc<PreparedStreamRecording>>>,
     value_count: usize,
@@ -327,6 +330,45 @@ pub(crate) struct CommandStreamInner {
 
     #[cfg(feature = "checked")]
     pub(crate) graph_id: GraphId,
+}
+
+#[derive(Debug)]
+struct PreparedStreamDependencies {
+    arguments: Box<[(usize, Box<[SubresourceAccess]>)]>,
+    sets: Box<[ResourceSetAccess]>,
+}
+
+impl PreparedStreamDependencies {
+    fn new(graph: &Graph, node_args: &[Option<usize>]) -> Self {
+        let mut slots = HashMap::new();
+        let mut arguments = Vec::<(usize, Vec<SubresourceAccess>)>::new();
+        let mut sets = Vec::new();
+        for exec in graph.cmds.iter().flat_map(|cmd| &cmd.execs) {
+            for (node_idx, accesses) in exec.accesses.iter() {
+                let Some(arg_idx) = node_args[node_idx] else {
+                    continue;
+                };
+                let slot = *slots.entry(arg_idx).or_insert_with(|| {
+                    let slot = arguments.len();
+                    arguments.push((arg_idx, Vec::new()));
+                    slot
+                });
+                arguments[slot].1.extend_from_slice(accesses);
+            }
+            for &access in &exec.resource_set_accesses {
+                if !sets.contains(&access) {
+                    sets.push(access);
+                }
+            }
+        }
+        Self {
+            arguments: arguments
+                .into_iter()
+                .map(|(arg, accesses)| (arg, accesses.into_boxed_slice()))
+                .collect(),
+            sets: sets.into_boxed_slice(),
+        }
+    }
 }
 
 /// A mutable command stream builder with graph-like methods.
@@ -1387,16 +1429,18 @@ impl Graph {
         bindings: &[Option<usize>],
         values: Arc<StreamValues>,
     ) {
-        if stream.inner.prepared {
-            self.append_prepared_command_stream(stream, bindings, values);
+        if let Some(dependencies) = &stream.inner.dependencies {
+            self.append_prepared_command_stream(stream, dependencies, bindings, values);
         } else {
             self.append_unprepared_command_stream(stream, bindings, values);
         }
     }
 
+    #[profiling::function]
     fn append_prepared_command_stream<A>(
         &mut self,
         stream: &CommandStream<A>,
+        dependencies: &PreparedStreamDependencies,
         bindings: &[Option<usize>],
         values: Arc<StreamValues>,
     ) {
@@ -1460,37 +1504,20 @@ impl Graph {
         let mut cmd = self.begin_cmd().debug_name("command stream");
         cmd.set_stream_scope_id(stream_scope_id);
 
-        for stream_cmd in &stream_graph.cmds {
-            for (node_idx, accesses) in stream_cmd
-                .execs
-                .iter()
-                .flat_map(|exec| exec.accesses.iter())
-            {
-                let Some(arg_idx) = stream.inner.node_args[node_idx] else {
-                    continue;
-                };
-                let parent_node_idx = bindings[arg_idx].expect("missing command stream argument");
-
-                for access in accesses {
-                    cmd.push_subresource_access_index(
-                        parent_node_idx,
-                        access.subresource,
-                        access.access,
-                    );
-                }
-            }
-        }
-
-        for access in stream_graph
-            .cmds
-            .iter()
-            .flat_map(|cmd| &cmd.execs)
-            .flat_map(|exec| &exec.resource_set_accesses)
         {
-            cmd.push_resource_set_access(
-                resource_set_map[access.resource_set_idx.as_usize()],
-                access.access_type,
-            );
+            profiling::scope!("Prepared stream dependency insertion");
+            // Remap into this frame's graph; its scheduling and access histories are not cached.
+            for (arg_idx, accesses) in &dependencies.arguments {
+                let parent_node_idx = bindings[*arg_idx].expect("missing command stream argument");
+                cmd.extend_subresource_accesses_index(parent_node_idx, accesses);
+            }
+
+            for access in &dependencies.sets {
+                cmd.push_resource_set_access(
+                    resource_set_map[access.resource_set_idx.as_usize()],
+                    access.access_type,
+                );
+            }
         }
 
         drop(submission);
@@ -2297,6 +2324,49 @@ mod test {
         graph.insert_cmd_stream(&stream).finish();
 
         assert_eq!(graph.cmds.len(), 1);
+    }
+
+    #[test]
+    fn prepared_dependencies_preserve_argument_accesses_on_rebinding() {
+        let info = BufferInfo::device_mem(
+            4096,
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+        );
+        let stream = CommandStream::prepare(&mut NoopPool, |stream| {
+            let a = stream.arg(info);
+            let b = stream.arg(info);
+            stream.fill_buffer(a, 0..64, 0);
+            stream.copy_buffer(a, b);
+            (a, b)
+        })
+        .unwrap();
+
+        for reverse in [false, true] {
+            let mut graph = Graph::new();
+            let mut nodes = [0; 2].map(|_| {
+                let index = graph.bind_stream_arg_resource(AnyResource::BufferArg(info));
+                BufferNode::new(
+                    index,
+                    #[cfg(feature = "checked")]
+                    graph.graph_id(),
+                )
+            });
+            if reverse {
+                nodes.swap(0, 1);
+            }
+            graph
+                .insert_cmd_stream(&stream)
+                .with_args([stream.args.0, stream.args.1].into_iter().zip(nodes))
+                .finish();
+            let accesses = &graph.cmds[0].execs[0].accesses;
+            let accesses = accesses.iter().map(|(index, accesses)| {
+                (index, accesses.iter().map(|access| access.access).collect::<Vec<_>>())
+            }).collect::<Vec<_>>();
+            assert_eq!(accesses, [
+                (nodes[0].index(), vec![AccessType::TransferWrite, AccessType::TransferRead]),
+                (nodes[1].index(), vec![AccessType::TransferWrite]),
+            ]);
+        }
     }
 
     #[cfg(feature = "checked")]

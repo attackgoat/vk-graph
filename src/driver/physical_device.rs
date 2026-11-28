@@ -4,9 +4,10 @@ use {
     super::{
         DriverError,
         instance::{ApiVersion, Instance},
+        wsi::{self, raw},
     },
     crate::driver::device::Device,
-    ash::{ext as ash_ext, khr as ash_khr, vk},
+    ash::{ext as ash_ext, khr as ash_khr, nv as ash_nv, vk},
     log::{debug, error, warn},
     std::{
         collections::HashSet,
@@ -546,6 +547,13 @@ pub struct PhysicalDevice {
     ///
     /// _Note:_ This field is read-only.
     pub vk_khr_synchronization2: bool,
+
+    pub(crate) vk_ext_present_timing: bool,
+    pub(crate) vk_khr_present_id2: bool,
+    pub(crate) vk_khr_present_mode_fifo_latest_ready: bool,
+    pub(crate) vk_khr_present_wait2: bool,
+    pub(crate) vk_nv_low_latency2: bool,
+    pub(crate) vk_nv_present_metering: bool,
 }
 
 impl PhysicalDevice {
@@ -592,6 +600,36 @@ impl PhysicalDevice {
 
         if self.vk_khr_present_wait.is_some() {
             enabled_ext_names.push(ash_khr::present_wait::NAME.as_ptr());
+        }
+
+        if self.vk_khr_present_id2 {
+            enabled_ext_names.push(raw::KHR_PRESENT_ID2_EXTENSION.name.as_cstr().as_ptr());
+        }
+
+        if self.vk_khr_present_wait2 {
+            enabled_ext_names.push(raw::KHR_PRESENT_WAIT2_EXTENSION.name.as_cstr().as_ptr());
+        }
+
+        if self.vk_ext_present_timing {
+            enabled_ext_names.push(raw::EXT_PRESENT_TIMING_EXTENSION.name.as_cstr().as_ptr());
+            enabled_ext_names.push(ash_khr::calibrated_timestamps::NAME.as_ptr());
+        }
+
+        if self.vk_khr_present_mode_fifo_latest_ready {
+            enabled_ext_names.push(
+                raw::KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION
+                    .name
+                    .as_cstr()
+                    .as_ptr(),
+            );
+        }
+
+        if self.vk_nv_low_latency2 {
+            enabled_ext_names.push(ash_nv::low_latency2::NAME.as_ptr());
+        }
+
+        if self.vk_nv_present_metering {
+            enabled_ext_names.push(raw::NV_PRESENT_METERING_EXTENSION.name.as_cstr().as_ptr());
         }
 
         if self.vk_khr_synchronization2 && self.instance.info.api_version < ApiVersion::Vulkan13 {
@@ -663,7 +701,13 @@ impl PhysicalDevice {
         let mut index_type_uint8_features = vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default();
         let mut opacity_micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
         let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut present_id2_features = raw::PhysicalDevicePresentId2FeaturesKHR::default();
+        let mut present_metering_features = raw::PhysicalDevicePresentMeteringFeaturesNV::default();
+        let mut present_mode_fifo_latest_ready_features =
+            raw::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
+        let mut present_timing_features = raw::PhysicalDevicePresentTimingFeaturesEXT::default();
         let mut present_wait_features = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+        let mut present_wait2_features = raw::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut ray_tracing_pipeline_features =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
@@ -695,6 +739,26 @@ impl PhysicalDevice {
 
         if self.vk_khr_present_wait.is_some() {
             features = features.push_next(&mut present_wait_features);
+        }
+
+        if self.vk_khr_present_id2 {
+            wsi::push_next!(features, present_id2_features);
+        }
+
+        if self.vk_khr_present_wait2 {
+            wsi::push_next!(features, present_wait2_features);
+        }
+
+        if self.vk_ext_present_timing {
+            wsi::push_next!(features, present_timing_features);
+        }
+
+        if self.vk_khr_present_mode_fifo_latest_ready {
+            wsi::push_next!(features, present_mode_fifo_latest_ready_features);
+        }
+
+        if self.vk_nv_present_metering {
+            wsi::push_next!(features, present_metering_features);
         }
 
         if self.vk_khr_ray_query {
@@ -868,6 +932,30 @@ impl PhysicalDevice {
             extension_names.contains(vk_extension_name(ash_khr::ray_tracing_pipeline::NAME));
         let vk_khr_swapchain = instance.khr_surface
             && extension_names.contains(vk_extension_name(ash_khr::swapchain::NAME));
+        let surface_capabilities2 = vk_khr_swapchain && instance.khr_get_surface_capabilities2;
+        let mut vk_khr_present_id2 = surface_capabilities2
+            && extension_names.contains(vk_extension_name(
+                raw::KHR_PRESENT_ID2_EXTENSION.name.as_cstr(),
+            ));
+        let mut vk_khr_present_wait2 = vk_khr_present_id2
+            && extension_names.contains(vk_extension_name(
+                raw::KHR_PRESENT_WAIT2_EXTENSION.name.as_cstr(),
+            ));
+        let mut vk_ext_present_timing = vk_khr_present_id2
+            && extension_names.contains(vk_extension_name(
+                raw::EXT_PRESENT_TIMING_EXTENSION.name.as_cstr(),
+            ))
+            && extension_names.contains(vk_extension_name(ash_khr::calibrated_timestamps::NAME));
+        let mut vk_khr_present_mode_fifo_latest_ready = vk_khr_swapchain
+            && extension_names.contains(vk_extension_name(
+                raw::KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION
+                    .name
+                    .as_cstr(),
+            ));
+        let mut vk_nv_present_metering = vk_khr_swapchain
+            && extension_names.contains(vk_extension_name(
+                raw::NV_PRESENT_METERING_EXTENSION.name.as_cstr(),
+            ));
         let mut vk_khr_synchronization2 = extension_names
             .contains(vk_extension_name(ash_khr::synchronization2::NAME))
             || instance.info.api_version >= ApiVersion::Vulkan13;
@@ -884,7 +972,13 @@ impl PhysicalDevice {
         let mut index_type_u8_features = vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default();
         let mut opacity_micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
         let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut present_id2_features = raw::PhysicalDevicePresentId2FeaturesKHR::default();
+        let mut present_metering_features = raw::PhysicalDevicePresentMeteringFeaturesNV::default();
+        let mut present_mode_fifo_latest_ready_features =
+            raw::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
+        let mut present_timing_features = raw::PhysicalDevicePresentTimingFeaturesEXT::default();
         let mut present_wait_features = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+        let mut present_wait2_features = raw::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut ray_tracing_pipeline_features =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
@@ -918,6 +1012,26 @@ impl PhysicalDevice {
             features = features.push_next(&mut present_wait_features);
         }
 
+        if vk_khr_present_id2 {
+            wsi::push_next!(features, present_id2_features);
+        }
+
+        if vk_khr_present_wait2 {
+            wsi::push_next!(features, present_wait2_features);
+        }
+
+        if vk_ext_present_timing {
+            wsi::push_next!(features, present_timing_features);
+        }
+
+        if vk_khr_present_mode_fifo_latest_ready {
+            wsi::push_next!(features, present_mode_fifo_latest_ready_features);
+        }
+
+        if vk_nv_present_metering {
+            wsi::push_next!(features, present_metering_features);
+        }
+
         if vk_khr_ray_query {
             features = features.push_next(&mut ray_query_features);
         }
@@ -935,10 +1049,23 @@ impl PhysicalDevice {
         }
         let features_v1_0 = features.features.into();
         let features_v1_1 = features_v1_1.into();
-        let features_v1_2 = features_v1_2.into();
+        let features_v1_2: Vulkan12Features = features_v1_2.into();
         vk_ext_index_type_uint8 &= index_type_u8_features.index_type_uint8 == vk::TRUE;
         vk_khr_present_id &= vk_khr_swapchain && present_id_features.present_id == vk::TRUE;
         vk_khr_present_wait &= present_wait_features.present_wait == vk::TRUE && vk_khr_present_id;
+        vk_khr_present_id2 &= present_id2_features.present_id2 == vk::TRUE;
+        vk_khr_present_wait2 &=
+            vk_khr_present_id2 && present_wait2_features.present_wait2 == vk::TRUE;
+        vk_ext_present_timing &= vk_khr_present_id2
+            && present_timing_features.present_timing == vk::TRUE
+            && present_timing_features.present_at_absolute_time == vk::TRUE;
+        vk_khr_present_mode_fifo_latest_ready &=
+            present_mode_fifo_latest_ready_features.present_mode_fifo_latest_ready == vk::TRUE;
+        vk_nv_present_metering &= present_metering_features.present_metering == vk::TRUE;
+        let vk_nv_low_latency2 = surface_capabilities2
+            && features_v1_2.timeline_semaphore
+            && (vk_khr_present_id || vk_khr_present_id2)
+            && extension_names.contains(vk_extension_name(ash_nv::low_latency2::NAME));
         vk_khr_ray_query &= ray_query_features.ray_query == vk::TRUE;
         vk_khr_synchronization2 &= synchronization2_features.synchronization2 == vk::TRUE;
         vk_ext_opacity_micromap &= vk_khr_synchronization2;
@@ -1024,6 +1151,12 @@ impl PhysicalDevice {
             vk_khr_ray_tracing_pipeline,
             vk_khr_swapchain,
             vk_khr_synchronization2,
+            vk_ext_present_timing,
+            vk_khr_present_id2,
+            vk_khr_present_mode_fifo_latest_ready,
+            vk_khr_present_wait2,
+            vk_nv_low_latency2,
+            vk_nv_present_metering,
         })
     }
 

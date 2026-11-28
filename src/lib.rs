@@ -811,6 +811,10 @@ impl ExecutionAccess {
     }
 
     fn push(&mut self, node_idx: NodeIndex, access: SubresourceAccess) {
+        self.extend(node_idx, std::iter::once(access));
+    }
+
+    fn extend(&mut self, node_idx: NodeIndex, accesses: impl IntoIterator<Item = SubresourceAccess>) {
         let Self::Building(builder) = self else {
             panic!("execution accesses are frozen")
         };
@@ -824,7 +828,7 @@ impl ExecutionAccess {
 
             idx
         });
-        builder.entries[idx].accesses.push(access);
+        builder.entries[idx].accesses.extend(accesses);
     }
 
     fn remap_nodes(&mut self, node_map: &[NodeIndex]) {

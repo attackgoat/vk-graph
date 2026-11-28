@@ -410,6 +410,18 @@ impl<'a> Command<'a> {
         );
     }
 
+    pub(crate) fn extend_subresource_accesses_index(
+        &mut self,
+        node_idx: NodeIndex,
+        accesses: &[SubresourceAccess],
+    ) {
+        debug_assert!(self.graph.resources.get(node_idx).is_some());
+        self.cmd_mut()
+            .expect_last_exec_mut()
+            .accesses
+            .extend(node_idx, accesses.iter().copied());
+    }
+
     /// Begin recording general-purpose work for this graph command.
     ///
     /// This is the entry point for building and updating an
