@@ -3781,6 +3781,8 @@ impl Submission {
             }
         }
 
+        let mut correlated_view_masks = SmallVec::<[u32; 4]>::new();
+
         // Add subpasses
         for (exec, graphics) in pass.execs.iter().zip(graphics) {
             let mut subpass_info = SubpassInfo::with_capacity(attachment_count);
@@ -3902,10 +3904,24 @@ impl Submission {
             }
 
             subpass_info.view_mask = exec.view_mask;
-            subpass_info.correlated_view_mask = exec.correlated_view_mask;
+
+            // Correlation hints apply to the whole render pass. Vulkan requires disjoint masks.
+            let mut mask = exec.correlated_view_mask;
+            if exec.view_mask != 0 && mask != 0 {
+                correlated_view_masks.retain(|previous| {
+                    if *previous & mask == 0 {
+                        return true;
+                    }
+
+                    mask |= *previous;
+                    false
+                });
+                correlated_view_masks.push(mask);
+            }
 
             subpasses.push(subpass_info);
         }
+        correlated_view_masks.sort_unstable();
 
         let exec_subpasses = Self::coalesce_subpasses(pass, graphics, &mut subpasses);
         Self::rebuild_preserve_attachments(&mut subpasses);
@@ -3915,6 +3931,7 @@ impl Submission {
         (
             RenderPassInfo {
                 attachments,
+                correlated_view_masks,
                 dependencies,
                 subpasses,
             },
@@ -14590,7 +14607,6 @@ mod test {
             |s| s.color_resolve_attachments[0] = s.color_attachments[0],
             |s| s.depth_stencil_attachment = Some(s.color_attachments[0]),
             |s| s.view_mask = 3,
-            |s| s.correlated_view_mask = 3,
         ];
         for mutate in mutations {
             let mut logical = vec![info.subpasses[0].clone(); 2];
@@ -14630,12 +14646,14 @@ mod test {
         let (info, mapping) = SubpassFixture::plan_subpasses(&pass);
         assert_eq!(&*mapping, &[0, 0]);
         assert_eq!(info.subpasses[0].view_mask, 3);
-        assert_eq!(info.subpasses[0].correlated_view_mask, 3);
+        assert_eq!(info.correlated_view_masks.as_slice(), &[3]);
         pass.execs[1].view_mask = 1;
         assert_eq!(&*SubpassFixture::plan_subpasses(&pass).1, &[0, 1]);
         pass.execs[1].view_mask = 3;
         pass.execs[1].correlated_view_mask = 1;
-        assert_eq!(&*SubpassFixture::plan_subpasses(&pass).1, &[0, 1]);
+        let (overlapping, mapping) = SubpassFixture::plan_subpasses(&pass);
+        assert_eq!(&*mapping, &[0, 0]);
+        assert_eq!(overlapping, info);
     }
 
     #[test]
@@ -14771,6 +14789,22 @@ mod test {
             Submission::input_attachment_descriptor(&pass, &mapping, &info, 4, 0);
         assert_eq!(attachment.target, 1);
         assert_eq!(layout, info.subpasses[2].input_attachments[0].layout);
+    }
+
+    #[test]
+    fn render_pass_cache_identity_uses_disjoint_view_correlations() {
+        let mut exec = SubpassFixture::color_attachment_exec(LoadOp::Load);
+        exec.view_mask = 0b11_1111;
+        let mut pass = SubpassFixture::subpass_command(vec![exec; 4]);
+        for (exec, mask) in pass.execs.iter_mut().zip([0b11_0000, 0b11, 0b1100, 0b0110]) {
+            exec.correlated_view_mask = mask;
+        }
+
+        let (info, mapping) = SubpassFixture::plan_subpasses(&pass);
+        assert_eq!(&*mapping, &[0, 0, 0, 0]);
+        assert_eq!(info.correlated_view_masks.as_slice(), &[0b1111, 0b11_0000]);
+        pass.execs.reverse();
+        assert_eq!(SubpassFixture::plan_subpasses(&pass).0, info);
     }
 
     #[test]
@@ -19038,7 +19072,7 @@ mod test {
                     graph
                         .begin_cmd()
                         .bind_pipeline(&fixture.pipelines[0])
-                        .multiview(view_mask, view_mask)
+                        .multiview(view_mask, if index == 0 { 0 } else { view_mask })
                         .depth_stencil(
                             DepthStencilInfo::DEPTH_WRITE_LESS
                                 .into_builder()
@@ -19124,9 +19158,14 @@ mod test {
                 );
                 let recording = &submission.recorded_commands[0];
                 assert_eq!(&*recording.exec_subpasses, &[0, 0, 0, 0]);
-                let subpass = &recording.render_pass.as_ref().unwrap().info.subpasses[0];
+                let info = &recording.render_pass.as_ref().unwrap().info;
+                if view_mask == 0 {
+                    assert!(info.correlated_view_masks.is_empty());
+                } else {
+                    assert_eq!(info.correlated_view_masks.as_slice(), &[view_mask]);
+                }
+                let subpass = &info.subpasses[0];
                 assert_eq!(subpass.view_mask, view_mask);
-                assert_eq!(subpass.correlated_view_mask, view_mask);
                 assert!(subpass.depth_stencil_attachment.is_some());
                 submission.recorded_commands.clear();
                 submission.queue_submit(&mut pool, 0, 0)?.wait()?;
