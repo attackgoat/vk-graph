@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve MSAA color resolve results after the render pass, even when the multisampled source
+  uses `StoreOp::DontCare` ([#122](https://github.com/attackgoat/vk-graph/issues/122)).
+
 ## [0.15.1]
 
 ### Fixed
