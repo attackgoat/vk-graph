@@ -2213,6 +2213,12 @@ impl RenderPassMergeAttachments {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RenderPassMergeImageLayout {
+    Attachment,
+    Fixed(vk::ImageLayout),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResourceSetSynchronization {
     DeferredToOuterBoundary,
@@ -4191,15 +4197,25 @@ impl Submission {
             .expect("invalid attachment target image")
     }
 
-    // Only framebuffer images have layout transitions described by subpass attachments.
-    // Other images keep one layout for the whole render pass.
+    // Only framebuffer subresources have layout transitions described by subpass attachments.
+    // Other subresources keep one layout for the whole render pass.
     fn extend_merge_image_layouts(
         cmd: &CommandData,
-        layouts: &mut HashMap<NodeIndex, Option<vk::ImageLayout>>,
+        resources: &[AnyResource],
+        layouts: &mut HashMap<NodeIndex, DenseMap<Option<RenderPassMergeImageLayout>>>,
     ) -> bool {
+        let mut assign = |node: NodeIndex, range, layout| {
+            let info = resources[node].expect_image_info();
+            layouts
+                .entry(node)
+                .or_insert_with(|| DenseMap::new(info, None))
+                .swap(Some(layout), info.resolve_subresource_counts(range))
+                .all(|(previous, _)| previous.is_none_or(|previous| previous == layout))
+        };
+
         for exec in &cmd.execs {
             let depth = exec.attachments.depth_stencil_attachment();
-            let framebuffer_nodes = exec
+            let framebuffer_attachments = exec
                 .attachments
                 .color_attachments()
                 .map(|(_, state)| state.attachment)
@@ -4213,20 +4229,25 @@ impl Submission {
                         .and_then(|state| state.resolve)
                         .map(|resolve| resolve.attachment),
                 )
-                .map(|attachment| attachment.target)
-                .collect::<SmallVec<[NodeIndex; 10]>>();
-            for &node in &framebuffer_nodes {
-                // None marks an image whose layout is set by attachment references.
-                if layouts.entry(node).or_insert(None).is_some() {
+                .collect::<SmallVec<[Attachment; 10]>>();
+            for attachment in &framebuffer_attachments {
+                let info = resources[attachment.target].expect_image_info();
+                if !assign(
+                    attachment.target,
+                    attachment.image_view_info(info).into(),
+                    RenderPassMergeImageLayout::Attachment,
+                ) {
                     return false;
                 }
             }
 
             for (node, accesses) in exec.accesses.iter() {
                 for access in accesses {
-                    if !matches!(access.subresource, SubresourceRange::Image(_)) {
+                    let SubresourceRange::Image(range) = access.subresource else {
                         continue;
-                    }
+                    };
+                    let info = resources[node].expect_image_info();
+                    let range = info.resolve_subresource_counts(range);
 
                     let layout = match access.access {
                         AccessType::ColorAttachmentRead
@@ -4239,14 +4260,22 @@ impl Submission {
                         | AccessType::StencilAttachmentWriteDepthReadOnly
                         | AccessType::FragmentShaderReadColorInputAttachment
                         | AccessType::FragmentShaderReadDepthStencilInputAttachment
-                            if framebuffer_nodes.contains(&node) =>
+                            if framebuffer_attachments.iter().any(|attachment| {
+                                attachment.target == node
+                                    && image_subresource_range_contains(
+                                        info.resolve_subresource_counts(
+                                            attachment.image_view_info(info).into(),
+                                        ),
+                                        range,
+                                    )
+                            }) =>
                         {
                             continue;
                         }
                         access => access_type_to_layout(access),
                     };
                     if let Some(layout) = layout
-                        && *layouts.entry(node).or_insert(Some(layout)) != Some(layout)
+                        && !assign(node, range, RenderPassMergeImageLayout::Fixed(layout))
                     {
                         return false;
                     }
@@ -4668,7 +4697,7 @@ impl Submission {
         let mut attachments = RenderPassMergeAttachments::default();
         let mut image_layouts = HashMap::new();
         if !attachments.append(first, multiview, layers)
-            || !Self::extend_merge_image_layouts(first, &mut image_layouts)
+            || !Self::extend_merge_image_layouts(first, resources, &mut image_layouts)
         {
             return 0;
         }
@@ -4694,7 +4723,7 @@ impl Submission {
                     return false;
                 }
 
-                Self::extend_merge_image_layouts(other, &mut image_layouts)
+                Self::extend_merge_image_layouts(other, resources, &mut image_layouts)
             })
             .count()
     }
@@ -14527,7 +14556,7 @@ mod test {
     }
 
     #[test]
-    fn render_pass_merge_requires_a_boundary_for_sampled_framebuffer_images() {
+    fn render_pass_merge_checks_sampled_framebuffer_subresources() {
         let attachment = SubpassFixture::color_attachment_exec(LoadOp::Load);
         let attachment_node = attachment
             .attachments
@@ -14537,23 +14566,150 @@ mod test {
             .target;
         let attachment = SubpassFixture::subpass_command(vec![attachment]);
 
-        let mut sampled = Execution::default();
-        sampled.accesses.push(
-            attachment_node,
-            SubresourceAccess {
-                access: AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer,
-                subresource: SubresourceRange::Image(color_subresource_range(0..1, 0..1)),
-            },
-        );
-        let sampled = SubpassFixture::subpass_command(vec![sampled]);
+        let info = ImageInfo::image_2d(
+            2,
+            2,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        )
+        .into_builder()
+        .mip_level_count(2)
+        .build();
+        let resources = vec![AnyResource::ImageArg(info); attachment_node + 1];
 
-        for (first, second) in [(&attachment, &sampled), (&sampled, &attachment)] {
-            let mut layouts = std::collections::HashMap::new();
-            assert!(Submission::extend_merge_image_layouts(first, &mut layouts));
-            assert!(!Submission::extend_merge_image_layouts(
-                second,
-                &mut layouts
-            ));
+        for (range, compatible) in [
+            (color_subresource_range(0..1, 0..1), false),
+            (color_subresource_range(0..1, 1..2), true),
+        ] {
+            let mut sampled = Execution::default();
+            sampled.accesses.push(
+                attachment_node,
+                SubresourceAccess {
+                    access: AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer,
+                    subresource: SubresourceRange::Image(range),
+                },
+            );
+            let sampled = SubpassFixture::subpass_command(vec![sampled]);
+
+            for (first, second) in [(&attachment, &sampled), (&sampled, &attachment)] {
+                let mut layouts = std::collections::HashMap::new();
+                assert!(Submission::extend_merge_image_layouts(
+                    first,
+                    &resources,
+                    &mut layouts
+                ));
+                assert_eq!(
+                    Submission::extend_merge_image_layouts(second, &resources, &mut layouts),
+                    compatible,
+                    "{range:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_pass_merge_tracks_image_layouts_per_subresource() {
+        let command = |access, range| {
+            let mut exec = Execution::default();
+            exec.accesses.push(
+                0,
+                SubresourceAccess {
+                    access,
+                    subresource: SubresourceRange::Image(range),
+                },
+            );
+            SubpassFixture::subpass_command(vec![exec])
+        };
+        let first = color_subresource_range(0..1, 0..1);
+        for (first, second, compatible) in [
+            (first, first, false),
+            (first, color_subresource_range(0..1, 1..2), true),
+            (first, color_subresource_range(1..2, 0..1), true),
+            (
+                color_subresource_range(0..1, 0..2),
+                color_subresource_range(0..1, 1..3),
+                false,
+            ),
+            (
+                color_subresource_range(0..2, 0..1),
+                color_subresource_range(1..3, 0..1),
+                false,
+            ),
+            (
+                first,
+                color_subresource_range(0..1, 1..2).level_count(vk::REMAINING_MIP_LEVELS),
+                true,
+            ),
+            (
+                color_subresource_range(0..1, 3..4),
+                color_subresource_range(0..1, 1..2).level_count(vk::REMAINING_MIP_LEVELS),
+                false,
+            ),
+            (
+                first,
+                color_subresource_range(1..2, 0..1).layer_count(vk::REMAINING_ARRAY_LAYERS),
+                true,
+            ),
+            (
+                color_subresource_range(3..4, 0..1),
+                color_subresource_range(1..2, 0..1).layer_count(vk::REMAINING_ARRAY_LAYERS),
+                false,
+            ),
+            (
+                first.aspect_mask(vk::ImageAspectFlags::DEPTH),
+                first.aspect_mask(vk::ImageAspectFlags::STENCIL),
+                true,
+            ),
+            (
+                first.aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
+                first.aspect_mask(vk::ImageAspectFlags::STENCIL),
+                false,
+            ),
+        ] {
+            let format = if first.aspect_mask == vk::ImageAspectFlags::COLOR {
+                vk::Format::R8G8B8A8_UNORM
+            } else {
+                vk::Format::D32_SFLOAT_S8_UINT
+            };
+            let info = ImageInfo::image_2d(8, 8, format, vk::ImageUsageFlags::SAMPLED)
+                .into_builder()
+                .array_layer_count(4)
+                .mip_level_count(4)
+                .build();
+            let resources = [AnyResource::ImageArg(info)];
+            let storage = AccessType::FragmentShaderWrite;
+            let sampled = AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer;
+            for (first_range, second_range) in [(first, second), (second, first)] {
+                for (first_access, second_access) in [
+                    (storage, sampled),
+                    (sampled, storage),
+                    (storage, storage),
+                    (sampled, sampled),
+                ] {
+                    let mut layouts = std::collections::HashMap::new();
+                    assert!(Submission::extend_merge_image_layouts(
+                        &command(first_access, first_range),
+                        &resources,
+                        &mut layouts,
+                    ));
+                    assert_eq!(
+                        Submission::extend_merge_image_layouts(
+                            &command(second_access, second_range),
+                            &resources,
+                            &mut layouts,
+                        ),
+                        compatible || first_access == second_access,
+                        "{first_range:?} {first_access:?} -> {second_range:?} {second_access:?}",
+                    );
+                    if compatible && first_access != second_access {
+                        assert!(!Submission::extend_merge_image_layouts(
+                            &command(second_access, first_range),
+                            &resources,
+                            &mut layouts,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -19334,6 +19490,141 @@ mod test {
                 "{first_access:?} -> {second_access:?}"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_preserves_input_with_disjoint_mip_layouts() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let mut pool = HashPool::new(&device);
+        let vertex = glsl!(kind: vert, r#"
+            #version 450
+            void main() {
+                vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+                gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+            }
+        "#);
+        let info = GraphicsPipelineInfo::builder()
+            .cull_mode(vk::CullModeFlags::NONE)
+            .build();
+        let writer = GraphicsPipeline::create(
+            &device,
+            info,
+            [
+                vertex.as_slice(),
+                glsl!(kind: frag, r#"
+                    #version 450
+                    layout(rgba8, binding = 0) writeonly uniform image2D auxiliary;
+                    layout(location = 0) out vec4 color;
+                    void main() {
+                        imageStore(auxiliary, ivec2(gl_FragCoord.xy), vec4(0.0, 0.0, 1.0, 1.0));
+                        color = vec4(1.0, 0.0, 0.0, 1.0);
+                    }
+                "#)
+                .as_slice(),
+            ],
+        )?;
+        let reader = GraphicsPipeline::create(
+            &device,
+            info,
+            [
+                vertex.as_slice(),
+                glsl!(kind: frag, r#"
+                    #version 450
+                    layout(input_attachment_index = 0, binding = 0) uniform subpassInput input_color;
+                    layout(binding = 1) uniform sampler2D auxiliary;
+                    layout(location = 1) out vec4 color;
+                    void main() {
+                        color = subpassLoad(input_color)
+                            + texelFetch(auxiliary, ivec2(gl_FragCoord.xy), 0);
+                    }
+                "#)
+                .as_slice(),
+            ],
+        )?;
+        let mut graph = Graph::new();
+        let input = graph.bind_resource(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+            ),
+        )?);
+        let output = graph.bind_resource(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            ),
+        )?);
+        let auxiliary_info = ImageInfo::image_2d(
+            4,
+            4,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )
+        .into_builder()
+        .mip_level_count(2)
+        .build();
+        let auxiliary = graph.bind_resource(Image::create(&device, auxiliary_info)?);
+        let mip = |level| {
+            auxiliary_info
+                .into_image_view()
+                .into_builder()
+                .base_mip_level(level)
+                .mip_level_count(1)
+                .build()
+        };
+        graph.clear_color_image(auxiliary, [0.0, 1.0, 0.0, 1.0]);
+        graph
+            .begin_cmd()
+            .bind_pipeline(&writer)
+            .color_attachment_image(0, input, LoadOp::CLEAR_BLACK_ALPHA_ZERO, StoreOp::Store)
+            .shader_subresource_access(0, auxiliary, mip(0), AccessType::FragmentShaderWrite)
+            .record_cmd(|cmd| {
+                cmd.draw(3, 1, 0, 0);
+            });
+        graph
+            .begin_cmd()
+            .bind_pipeline(&reader)
+            .color_attachment_image(0, input, LoadOp::Load, StoreOp::DontCare)
+            .color_attachment_image(1, output, LoadOp::CLEAR_BLACK_ALPHA_ZERO, StoreOp::Store)
+            .shader_subresource_access(
+                1,
+                auxiliary,
+                mip(1),
+                AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer,
+            )
+            .record_cmd(|cmd| {
+                cmd.draw(3, 1, 0, 0);
+            });
+        let readback = Arc::new(Buffer::create(
+            &device,
+            BufferInfo::host_mem(16, vk::BufferUsageFlags::TRANSFER_DST),
+        )?);
+        SubpassFixture::readback(&mut graph, output.into(), &readback);
+
+        let mut submission = graph.finalize();
+        submission.prepare_command_stream(&mut pool)?;
+        assert_eq!(SubpassFixture::subpass_counts(&submission), [2]);
+        let recording = submission
+            .recorded_commands
+            .iter()
+            .find(|command| command.render_pass.is_some())
+            .unwrap();
+        assert_eq!(&*recording.exec_subpasses, &[0, 1]);
+        submission.recorded_commands.clear();
+        submission.queue_submit(&mut pool, 0, 0)?.wait()?;
+        let (pixels, _) = Buffer::mapped_slice(&readback).as_chunks::<4>();
+        assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
 
         Ok(())
     }
