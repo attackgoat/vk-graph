@@ -4191,8 +4191,8 @@ impl Submission {
             .expect("invalid attachment target image")
     }
 
-    // A mixed-sample merge must still fit in one render pass. Only framebuffer images have layout
-    // transitions described by subpass attachments. Other images keep one layout for the whole pass.
+    // Only framebuffer images have layout transitions described by subpass attachments.
+    // Other images keep one layout for the whole render pass.
     fn extend_merge_image_layouts(
         cmd: &CommandData,
         layouts: &mut HashMap<NodeIndex, Option<vk::ImageLayout>>,
@@ -4645,9 +4645,9 @@ impl Submission {
             return 0;
         }
 
-        let Some(first_pipeline) = Self::first_graphic_pipeline(first) else {
+        if Self::first_graphic_pipeline(first).is_none() {
             return 0;
-        };
+        }
         let first_exec = first.expect_first_exec();
         let multiview = Self::is_multiview(first_exec.view_mask);
         let layers = (!multiview).then(|| {
@@ -4666,28 +4666,19 @@ impl Submission {
                 .map_or(1, |attachment| attachment.array_layer_count)
         });
         let mut attachments = RenderPassMergeAttachments::default();
-        if !attachments.append(first, multiview, layers) {
+        let mut image_layouts = HashMap::new();
+        if !attachments.append(first, multiview, layers)
+            || !Self::extend_merge_image_layouts(first, &mut image_layouts)
+        {
             return 0;
         }
 
         let extent = Self::render_extent(resources, first);
         let has_color = !attachments.color.is_empty();
         let has_depth = attachments.depth_stencil.is_some();
-        let samples = first_pipeline.inner.info.samples;
-        let has_other_sample_count = |cmd: &CommandData| {
-            cmd.execs.iter().any(|exec| {
-                exec.pipeline
-                    .as_ref()
-                    .and_then(ExecutionPipeline::as_graphics)
-                    .is_some_and(|pipeline| pipeline.inner.info.samples != samples)
-            })
-        };
-        let first_is_mixed = has_other_sample_count(first);
-        let mut mixed_layouts = None;
         upcoming
             .iter()
-            .enumerate()
-            .take_while(|&(accepted, &cmd_idx)| {
+            .take_while(|&&cmd_idx| {
                 let other = cmds[cmd_idx].as_ref().expect("missing scheduled cmd");
                 let Some(pipeline) = Self::first_graphic_pipeline(other) else {
                     return false;
@@ -4703,27 +4694,7 @@ impl Submission {
                     return false;
                 }
 
-                // Only the newly allowed mixed-sample groups need this additional layout proof.
-                // Scan the accepted prefix once, then check each subsequent candidate as it arrives.
-                if mixed_layouts.is_none() && (first_is_mixed || has_other_sample_count(other)) {
-                    let mut layouts = HashMap::new();
-                    if !Self::extend_merge_image_layouts(first, &mut layouts)
-                        || !upcoming[..accepted].iter().all(|&idx| {
-                            Self::extend_merge_image_layouts(
-                                cmds[idx].as_ref().expect("missing scheduled cmd"),
-                                &mut layouts,
-                            )
-                        })
-                    {
-                        return false;
-                    }
-
-                    mixed_layouts = Some(layouts);
-                }
-
-                mixed_layouts
-                    .as_mut()
-                    .is_none_or(|layouts| Self::extend_merge_image_layouts(other, layouts))
+                Self::extend_merge_image_layouts(other, &mut image_layouts)
             })
             .count()
     }
@@ -14556,7 +14527,7 @@ mod test {
     }
 
     #[test]
-    fn mixed_sample_merge_requires_a_boundary_for_sampled_framebuffer_images() {
+    fn render_pass_merge_requires_a_boundary_for_sampled_framebuffer_images() {
         let attachment = SubpassFixture::color_attachment_exec(LoadOp::Load);
         let attachment_node = attachment
             .attachments
@@ -19302,6 +19273,66 @@ mod test {
             submission.queue_submit(&mut pool, 0, 0)?.wait()?;
             let (pixels, _) = Buffer::mapped_slice(&output).as_chunks::<4>();
             assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_checks_same_sample_image_layouts() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let opaque = SubpassFixture::test_triangle_pipeline(&device)?;
+        let additive = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder().blend(BlendInfo::ADDITIVE),
+        )?;
+        let target = Arc::new(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ),
+        )?);
+        let input = Arc::new(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
+            ),
+        )?);
+        let storage = AccessType::FragmentShaderWrite;
+        let sampled = AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer;
+        for (first_access, second_access, expected_count) in [
+            (storage, storage, 1),
+            (sampled, sampled, 1),
+            (storage, sampled, 2),
+            (sampled, storage, 2),
+        ] {
+            let mut graph = Graph::new();
+            let target = graph.bind_resource(&target);
+            let input = graph.bind_resource(&input);
+            for (pipeline, access) in [(&opaque, first_access), (&additive, second_access)] {
+                graph
+                    .begin_cmd()
+                    .bind_pipeline(pipeline)
+                    .color_attachment_image(0, target, LoadOp::Load, StoreOp::Store)
+                    .resource_access(input, access)
+                    .record_cmd(|_| {});
+            }
+
+            let mut submission = graph.finalize();
+            let mut schedule = vec![0, 1];
+            submission.merge_scheduled_cmds(&mut schedule);
+            assert_eq!(
+                submission.graph.cmds.len(),
+                expected_count,
+                "{first_access:?} -> {second_access:?}"
+            );
         }
 
         Ok(())
