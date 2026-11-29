@@ -2720,16 +2720,9 @@ impl Submission {
         let lhs_pipeline = unsafe { lhs_pipeline.unwrap_unchecked() };
         let rhs_pipeline = unsafe { rhs_pipeline.unwrap_unchecked() };
 
-        // Must be same general rasterization modes
-        let lhs_info = lhs_pipeline.inner.info;
-        let rhs_info = rhs_pipeline.inner.info;
-        if lhs_info.blend != rhs_info.blend
-            || lhs_info.cull_mode != rhs_info.cull_mode
-            || lhs_info.front_face != rhs_info.front_face
-            || lhs_info.polygon_mode != rhs_info.polygon_mode
-            || lhs_info.samples != rhs_info.samples
-        {
-            trace!("  different rasterization modes",);
+        // Each execution binds its own pipeline; only sample counts must match here.
+        if lhs_pipeline.inner.info.samples != rhs_pipeline.inner.info.samples {
+            trace!("  different sample counts");
 
             return false;
         }
@@ -9521,7 +9514,7 @@ mod test {
             descriptor_set::{DescriptorSet, DescriptorSetInfo, DescriptorSetUpdateInfo},
             device::Device,
             fence::Fence,
-            graphics::{DepthStencilInfo, GraphicsPipeline, GraphicsPipelineInfo},
+            graphics::{BlendInfo, DepthStencilInfo, GraphicsPipeline, GraphicsPipelineInfo},
             image::{Image, ImageAccessSet, ImageInfo, SampleCount},
             render_pass::{RenderPassInfo, SubpassDependency, SubpassInfo},
             sync::{self, AccessType, BufferBarrier, GlobalBarrier},
@@ -10235,9 +10228,16 @@ mod test {
         }
 
         fn test_triangle_pipeline(device: &Device) -> Result<GraphicsPipeline, DriverError> {
+            Self::test_triangle_pipeline_with_info(device, GraphicsPipelineInfo::default())
+        }
+
+        fn test_triangle_pipeline_with_info(
+            device: &Device,
+            info: impl Into<GraphicsPipelineInfo>,
+        ) -> Result<GraphicsPipeline, DriverError> {
             GraphicsPipeline::create(
                 device,
-                GraphicsPipelineInfo::default(),
+                info,
                 [
                     glsl!(
                         r#"
@@ -18987,6 +18987,67 @@ mod test {
             }
         }
         drop(device);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_keeps_pipeline_state() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let mut pool = HashPool::new(&device);
+        let culled = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder().cull_mode(vk::CullModeFlags::FRONT_AND_BACK),
+        )?;
+        let additive = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder()
+                .blend(BlendInfo::ADDITIVE)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::CLOCKWISE),
+        )?;
+        let mut graph = Graph::new();
+        let target = graph.bind_resource(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            ),
+        )?);
+        let output = Arc::new(Buffer::create(
+            &device,
+            BufferInfo::host_mem(2 * 2 * 4, vk::BufferUsageFlags::TRANSFER_DST),
+        )?);
+        for (pipeline, load, store) in [
+            (
+                &culled,
+                LoadOp::Clear([0.0, 1.0, 0.0, 1.0].into()),
+                StoreOp::DontCare,
+            ),
+            (&additive, LoadOp::Load, StoreOp::Store),
+        ] {
+            graph
+                .begin_cmd()
+                .bind_pipeline(pipeline)
+                .color_attachment_image(0, target, load, store)
+                .record_cmd(|cmd| {
+                    cmd.draw(3, 1, 0, 0);
+                });
+        }
+        SubpassFixture::readback(&mut graph, target.into(), &output);
+
+        let mut submission = graph.finalize();
+        submission.prepare_command_stream(&mut pool)?;
+        assert_eq!(SubpassFixture::subpass_counts(&submission), [1]);
+        submission.recorded_commands.clear();
+        submission.queue_submit(&mut pool, 0, 0)?.wait()?;
+
+        // The first triangle is culled; the second adds red to the green clear.
+        let (pixels, _) = Buffer::mapped_slice(&output).as_chunks::<4>();
+        assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
+
         Ok(())
     }
 
