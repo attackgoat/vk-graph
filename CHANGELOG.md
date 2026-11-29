@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Merge compatible graphics passes across changes in blending, culling, front-face winding, or
   polygon mode ([#121](https://github.com/attackgoat/vk-graph/issues/121)).
+- Allow graphics commands with different sample counts to share a render pass in separate subpasses.
 - Preserve MSAA color resolve results after the render pass, even when the multisampled source
   uses `StoreOp::DontCare` ([#122](https://github.com/attackgoat/vk-graph/issues/122)).
 

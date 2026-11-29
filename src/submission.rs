@@ -2162,6 +2162,57 @@ impl RecordingOwnership {
     }
 }
 
+#[derive(Default)]
+struct RenderPassMergeAttachments {
+    color: SmallVec<[Option<Attachment>; 8]>,
+    depth_stencil: Option<Attachment>,
+    depth_stencil_resolve: Option<Attachment>,
+}
+
+impl RenderPassMergeAttachments {
+    // The caller ends the group if a candidate does not fit.
+    fn append(&mut self, cmd: &CommandData, multiview: bool, layers: Option<u32>) -> bool {
+        for exec in &cmd.execs {
+            if Submission::is_multiview(exec.view_mask) != multiview {
+                return false;
+            }
+
+            for (idx, state) in exec.attachments.color_attachments() {
+                let idx = idx as usize;
+                if self.color.len() <= idx {
+                    self.color.resize(idx + 1, None);
+                }
+
+                if !Self::assign(&mut self.color[idx], state.attachment, layers) {
+                    return false;
+                }
+            }
+
+            if let Some(state) = exec.attachments.depth_stencil_attachment() {
+                if state.is_attachment
+                    && !Self::assign(&mut self.depth_stencil, state.attachment, layers)
+                {
+                    return false;
+                }
+
+                if let Some(resolve) = state.resolve
+                    && !Self::assign(&mut self.depth_stencil_resolve, resolve.attachment, layers)
+                {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    fn assign(slot: &mut Option<Attachment>, attachment: Attachment, layers: Option<u32>) -> bool {
+        // A framebuffer slot has one image view for the entire render pass.
+        layers.is_none_or(|layers| layers == attachment.array_layer_count)
+            && Submission::attachments_are_exact(*slot.get_or_insert(attachment), attachment)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResourceSetSynchronization {
     DeferredToOuterBoundary,
@@ -2699,107 +2750,6 @@ impl Submission {
             submit_retained: Vec::new(),
             touched_image_sets,
         }
-    }
-
-    #[profiling::function]
-    fn allow_merge_passes(lhs: &CommandData, rhs: &CommandData) -> bool {
-        let lhs_pipeline = Submission::first_graphic_pipeline(lhs);
-        if lhs_pipeline.is_none() {
-            trace!("  {} is not graphics", lhs.name());
-
-            return false;
-        }
-
-        let rhs_pipeline = Submission::first_graphic_pipeline(rhs);
-        if rhs_pipeline.is_none() {
-            trace!("  {} is not graphics", rhs.name());
-
-            return false;
-        }
-
-        let lhs_pipeline = unsafe { lhs_pipeline.unwrap_unchecked() };
-        let rhs_pipeline = unsafe { rhs_pipeline.unwrap_unchecked() };
-
-        // Each execution binds its own pipeline; only sample counts must match here.
-        if lhs_pipeline.inner.info.samples != rhs_pipeline.inner.info.samples {
-            trace!("  different sample counts");
-
-            return false;
-        }
-
-        let rhs = rhs.execs.first();
-
-        // Commands without executions are filtered before scheduling.
-        debug_assert!(rhs.is_some());
-
-        let rhs = unsafe { rhs.unwrap_unchecked() };
-
-        let mut common_color_attachment = false;
-        let mut common_depth_attachment = false;
-
-        // Now we need to know what the subpasses (we may have prior merges) wrote
-        for lhs in lhs.execs.iter().rev() {
-            // Multiview subpasses cannot be combined with non-multiview subpasses
-            if Submission::is_multiview(lhs.view_mask) != Submission::is_multiview(rhs.view_mask) {
-                trace!("  incompatible multiview");
-
-                return false;
-            }
-
-            // Compare individual color attachments for compatibility
-            for (attachment_idx, lhs_attachment) in lhs.attachments.color_attachments() {
-                let rhs_attachment = rhs
-                    .attachments
-                    .color_attachment(attachment_idx)
-                    .map(|state| state.attachment);
-
-                if !Attachment::are_compatible(Some(lhs_attachment.attachment), rhs_attachment) {
-                    trace!("  incompatible color attachments");
-
-                    return false;
-                }
-
-                common_color_attachment = true;
-            }
-
-            // Compare depth/stencil attachments for compatibility
-            let lhs_depth_stencil = lhs
-                .attachments
-                .depth_stencil_attachment()
-                .map(|state| state.attachment);
-
-            let rhs_depth_stencil = rhs
-                .attachments
-                .depth_stencil_attachment()
-                .map(|state| state.attachment);
-
-            if !Attachment::are_compatible(lhs_depth_stencil, rhs_depth_stencil) {
-                trace!("  incompatible depth/stencil attachments");
-
-                return false;
-            }
-
-            common_depth_attachment |= lhs_depth_stencil.is_some() && rhs_depth_stencil.is_some();
-        }
-
-        // Keep color and depth on tile
-        if common_color_attachment || common_depth_attachment {
-            trace!("  merging due to common image");
-
-            return true;
-        }
-
-        // Keep input on tile
-        if !rhs_pipeline.inner.input_attachments.is_empty() {
-            trace!("  merging due to subpass input");
-
-            return true;
-        }
-
-        trace!("  not merging");
-
-        // No reason to merge, so don't
-        false
     }
 
     #[cfg(feature = "checked")]
@@ -4224,6 +4174,72 @@ impl Submission {
             .expect("invalid attachment target image")
     }
 
+    // A mixed-sample merge must still fit in one render pass. Only framebuffer images have layout
+    // transitions described by subpass attachments. Other images keep one layout for the whole pass.
+    fn extend_merge_image_layouts(
+        cmd: &CommandData,
+        layouts: &mut HashMap<NodeIndex, Option<vk::ImageLayout>>,
+    ) -> bool {
+        for exec in &cmd.execs {
+            let depth = exec.attachments.depth_stencil_attachment();
+            let framebuffer_nodes = exec
+                .attachments
+                .color_attachments()
+                .map(|(_, state)| state.attachment)
+                .chain(
+                    depth
+                        .filter(|state| state.is_attachment)
+                        .map(|state| state.attachment),
+                )
+                .chain(
+                    depth
+                        .and_then(|state| state.resolve)
+                        .map(|resolve| resolve.attachment),
+                )
+                .map(|attachment| attachment.target)
+                .collect::<SmallVec<[NodeIndex; 10]>>();
+            for &node in &framebuffer_nodes {
+                // None marks an image whose layout is set by attachment references.
+                if layouts.entry(node).or_insert(None).is_some() {
+                    return false;
+                }
+            }
+
+            for (node, accesses) in exec.accesses.iter() {
+                for access in accesses {
+                    if !matches!(access.subresource, SubresourceRange::Image(_)) {
+                        continue;
+                    }
+
+                    let layout = match access.access {
+                        AccessType::ColorAttachmentRead
+                        | AccessType::ColorAttachmentReadWrite
+                        | AccessType::ColorAttachmentWrite
+                        | AccessType::DepthStencilAttachmentRead
+                        | AccessType::DepthStencilAttachmentReadWrite
+                        | AccessType::DepthStencilAttachmentWrite
+                        | AccessType::DepthAttachmentWriteStencilReadOnly
+                        | AccessType::StencilAttachmentWriteDepthReadOnly
+                        | AccessType::FragmentShaderReadColorInputAttachment
+                        | AccessType::FragmentShaderReadDepthStencilInputAttachment
+                            if framebuffer_nodes.contains(&node) =>
+                        {
+                            continue;
+                        }
+                        access => access_type_to_layout(access),
+                    };
+                    if let Some(layout) = layout
+                        && *layouts.entry(node).or_insert(Some(layout)) != Some(layout)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
     fn first_graphic_pipeline(pass: &CommandData) -> Option<&GraphicsPipeline> {
         pass.execs
             .first()
@@ -4601,6 +4617,100 @@ impl Submission {
             .dst_access_mask(dst_access_mask)
     }
 
+    #[profiling::function]
+    fn mergeable_command_count(
+        first: &CommandData,
+        upcoming: &[usize],
+        cmds: &[Option<CommandData>],
+        resources: &[AnyResource],
+    ) -> usize {
+        if upcoming.is_empty() {
+            return 0;
+        }
+
+        let Some(first_pipeline) = Self::first_graphic_pipeline(first) else {
+            return 0;
+        };
+        let first_exec = first.expect_first_exec();
+        let multiview = Self::is_multiview(first_exec.view_mask);
+        let layers = (!multiview).then(|| {
+            first_exec
+                .attachments
+                .color_attachments()
+                .map(|(_, state)| state.attachment)
+                .chain(
+                    first_exec
+                        .attachments
+                        .depth_stencil_attachment()
+                        .filter(|state| state.is_attachment)
+                        .map(|state| state.attachment),
+                )
+                .next()
+                .map_or(1, |attachment| attachment.array_layer_count)
+        });
+        let mut attachments = RenderPassMergeAttachments::default();
+        if !attachments.append(first, multiview, layers) {
+            return 0;
+        }
+
+        let extent = Self::render_extent(resources, first);
+        let has_color = !attachments.color.is_empty();
+        let has_depth = attachments.depth_stencil.is_some();
+        let samples = first_pipeline.inner.info.samples;
+        let has_other_sample_count = |cmd: &CommandData| {
+            cmd.execs.iter().any(|exec| {
+                exec.pipeline
+                    .as_ref()
+                    .and_then(ExecutionPipeline::as_graphics)
+                    .is_some_and(|pipeline| pipeline.inner.info.samples != samples)
+            })
+        };
+        let first_is_mixed = has_other_sample_count(first);
+        let mut mixed_layouts = None;
+        upcoming
+            .iter()
+            .enumerate()
+            .take_while(|&(accepted, &cmd_idx)| {
+                let other = cmds[cmd_idx].as_ref().expect("missing scheduled cmd");
+                let Some(pipeline) = Self::first_graphic_pipeline(other) else {
+                    return false;
+                };
+                let other_exec = other.expect_first_exec();
+                let shares_depth =
+                    has_depth && other_exec.attachments.depth_stencil_attachment().is_some();
+                let has_input = !pipeline.inner.input_attachments.is_empty();
+                if !(has_color || shares_depth || has_input)
+                    || Self::render_extent(resources, other) != extent
+                    || !attachments.append(other, multiview, layers)
+                {
+                    return false;
+                }
+
+                // Only the newly allowed mixed-sample groups need this additional layout proof.
+                // Scan the accepted prefix once, then check each subsequent candidate as it arrives.
+                if mixed_layouts.is_none() && (first_is_mixed || has_other_sample_count(other)) {
+                    let mut layouts = HashMap::new();
+                    if !Self::extend_merge_image_layouts(first, &mut layouts)
+                        || !upcoming[..accepted].iter().all(|&idx| {
+                            Self::extend_merge_image_layouts(
+                                cmds[idx].as_ref().expect("missing scheduled cmd"),
+                                &mut layouts,
+                            )
+                        })
+                    {
+                        return false;
+                    }
+
+                    mixed_layouts = Some(layouts);
+                }
+
+                mixed_layouts
+                    .as_mut()
+                    .is_none_or(|layouts| Self::extend_merge_image_layouts(other, layouts))
+            })
+            .count()
+    }
+
     // Merge contiguous scheduled graphics commands with compatible attachments. Scheduled command
     // order is final during this function.
     #[profiling::function]
@@ -4630,24 +4740,13 @@ impl Submission {
 
                 // Find candidates
                 let merge_start = schedule_idx + 1;
-                let mut merge_end = merge_start;
-                while merge_end < schedule.len() {
-                    let other = cmds[schedule[merge_end]]
-                        .as_ref()
-                        .expect("missing scheduled cmd");
-
-                    debug!(
-                        "attempting to merge [{schedule_idx}: {}] with [{merge_end}: {}]",
-                        cmd.name(),
-                        other.name()
+                let merge_end = merge_start
+                    + Self::mergeable_command_count(
+                        &cmd,
+                        &schedule[merge_start..],
+                        cmds,
+                        &self.graph.resources,
                     );
-
-                    if Self::allow_merge_passes(&cmd, other) {
-                        merge_end += 1;
-                    } else {
-                        break;
-                    }
-                }
 
                 if log_enabled!(Trace) && merge_start != merge_end {
                     trace!(
@@ -7065,7 +7164,7 @@ impl Submission {
                     .map(|state| state.attachment),
             )
             .map(|attachment| {
-                let info = Self::expect_attachment_image(bindings, &attachment).info;
+                let info = bindings[attachment.target].expect_image_info();
 
                 (
                     info.width >> attachment.base_mip_level,
@@ -14410,6 +14509,67 @@ mod test {
     }
 
     #[test]
+    fn render_pass_merge_checks_slots_introduced_by_later_commands() {
+        let first = SubpassFixture::color_attachment_exec(LoadOp::Load);
+        let mut views = super::RenderPassMergeAttachments::default();
+        assert!(views.append(
+            &SubpassFixture::subpass_command(vec![first.clone()]),
+            false,
+            Some(1)
+        ));
+
+        let mut second = first.clone();
+        let mut late = second.attachments.color_attachment(0).copied().unwrap();
+        late.attachment.target = 2;
+        second.attachments.set_color_attachment(1, late);
+        assert!(views.append(
+            &SubpassFixture::subpass_command(vec![second]),
+            false,
+            Some(1)
+        ));
+
+        let mut third = first;
+        late.attachment.target = 3;
+        third.attachments.set_color_attachment(1, late);
+        assert!(!views.append(
+            &SubpassFixture::subpass_command(vec![third]),
+            false,
+            Some(1)
+        ));
+    }
+
+    #[test]
+    fn mixed_sample_merge_requires_a_boundary_for_sampled_framebuffer_images() {
+        let attachment = SubpassFixture::color_attachment_exec(LoadOp::Load);
+        let attachment_node = attachment
+            .attachments
+            .color_attachment(0)
+            .unwrap()
+            .attachment
+            .target;
+        let attachment = SubpassFixture::subpass_command(vec![attachment]);
+
+        let mut sampled = Execution::default();
+        sampled.accesses.push(
+            attachment_node,
+            SubresourceAccess {
+                access: AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer,
+                subresource: SubresourceRange::Image(color_subresource_range(0..1, 0..1)),
+            },
+        );
+        let sampled = SubpassFixture::subpass_command(vec![sampled]);
+
+        for (first, second) in [(&attachment, &sampled), (&sampled, &attachment)] {
+            let mut layouts = std::collections::HashMap::new();
+            assert!(Submission::extend_merge_image_layouts(first, &mut layouts));
+            assert!(!Submission::extend_merge_image_layouts(
+                second,
+                &mut layouts
+            ));
+        }
+    }
+
+    #[test]
     fn physical_grouping_matches_actual_roles_layouts_samples_and_multiview_metadata() {
         let pass = SubpassFixture::subpass_command(vec![
             SubpassFixture::color_attachment_exec(
@@ -18987,6 +19147,124 @@ mod test {
             }
         }
         drop(device);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_allows_resolve_then_single_sample_draw() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let color_info = ImageInfo::image_2d(
+            2,
+            2,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        );
+        let samples = SampleCount::Type4;
+        let multisample_info = color_info
+            .into_builder()
+            .sample_count(samples)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+            )
+            .build();
+        if !device
+            .physical
+            .image_format_properties(
+                multisample_info.format,
+                multisample_info.image_type,
+                multisample_info.tiling,
+                multisample_info.usage,
+                multisample_info.flags,
+            )?
+            .is_some_and(|properties| properties.sample_counts.contains(samples.into()))
+        {
+            eprintln!("skipping mixed-sample merge regression: transient 4x color unsupported");
+            return Ok(());
+        }
+
+        let multisample = GraphicsPipeline::create(
+            &device,
+            GraphicsPipelineInfo::builder()
+                .samples(samples)
+                .cull_mode(vk::CullModeFlags::NONE),
+            [
+                glsl!(kind: vert, r#"
+                    #version 450
+                    void main() {
+                        vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+                        gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+                    }
+                "#)
+                .as_slice(),
+                glsl!(kind: frag, r#"
+                    #version 450
+                    layout(location = 1) out vec4 color;
+                    void main() {
+                        color = vec4(0.0, 1.0, 0.0, 1.0);
+                    }
+                "#)
+                .as_slice(),
+            ],
+        )?;
+        let overlay = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder()
+                .blend(BlendInfo::ADDITIVE)
+                .cull_mode(vk::CullModeFlags::NONE),
+        )?;
+        let mut pool = HashPool::new(&device);
+        for (layers, view_mask) in [(1, 0), (2, 0b11)] {
+            if layers > 1
+                && (!device.physical.features_v1_1.multiview
+                    || device.physical.properties_v1_1.max_multiview_view_count < layers)
+            {
+                eprintln!("skipping mixed-sample multiview variant: two views unsupported");
+                continue;
+            }
+
+            let mut graph = Graph::new();
+            let msaa = graph.bind_resource(Image::create(
+                &device,
+                multisample_info.into_builder().array_layer_count(layers),
+            )?);
+            let resolved = graph.bind_resource(Image::create(
+                &device,
+                color_info.into_builder().array_layer_count(layers),
+            )?);
+            let output = Arc::new(Buffer::create(
+                &device,
+                BufferInfo::host_mem(2 * 2 * 4, vk::BufferUsageFlags::TRANSFER_DST),
+            )?);
+            graph
+                .begin_cmd()
+                .bind_pipeline(&multisample)
+                .multiview(view_mask, view_mask)
+                .color_attachment_image(1, msaa, LoadOp::CLEAR_BLACK_ALPHA_ZERO, StoreOp::DontCare)
+                .color_attachment_resolve_image(1, 0, resolved)
+                .record_cmd(|cmd| {
+                    cmd.draw(3, 1, 0, 0);
+                });
+            graph
+                .begin_cmd()
+                .bind_pipeline(&overlay)
+                .multiview(view_mask, view_mask)
+                .color_attachment_image(0, resolved, LoadOp::Load, StoreOp::Store)
+                .record_cmd(|cmd| {
+                    cmd.draw(3, 1, 0, 0);
+                });
+            SubpassFixture::readback(&mut graph, resolved.into(), &output);
+
+            let mut submission = graph.finalize();
+            submission.prepare_command_stream(&mut pool)?;
+            assert_eq!(SubpassFixture::subpass_counts(&submission), [2]);
+            assert_eq!(&*submission.recorded_commands[0].exec_subpasses, &[0, 1]);
+            submission.recorded_commands.clear();
+            submission.queue_submit(&mut pool, 0, 0)?.wait()?;
+            let (pixels, _) = Buffer::mapped_slice(&output).as_chunks::<4>();
+            assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
+        }
+
         Ok(())
     }
 

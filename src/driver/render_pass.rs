@@ -9,6 +9,7 @@ use {
     },
     ash::vk::{self, Handle},
     log::{trace, warn},
+    smallvec::SmallVec,
     std::{
         collections::{HashMap, hash_map::Entry},
         slice,
@@ -138,16 +139,26 @@ impl RenderPass {
             .copied()
             .map(Into::into)
             .collect::<Box<_>>();
-        let correlated_view_masks = if info.subpasses.iter().any(|subpass| subpass.view_mask != 0) {
-            {
-                info.subpasses
-                    .iter()
-                    .map(|subpass| subpass.correlated_view_mask)
-                    .collect::<Box<_>>()
+        let mut correlated_view_masks = SmallVec::<[u32; 4]>::new();
+        for subpass in &info.subpasses {
+            let mut mask = subpass.correlated_view_mask;
+            if subpass.view_mask == 0 || mask == 0 {
+                continue;
             }
-        } else {
-            Default::default()
-        };
+
+            // Correlation hints are render-pass-wide, and Vulkan requires disjoint masks.
+            correlated_view_masks.retain(|previous| {
+                if *previous & mask == 0 {
+                    true
+                } else {
+                    mask |= *previous;
+
+                    false
+                }
+            });
+            correlated_view_masks.push(mask);
+        }
+
         let dependencies = info
             .dependencies
             .iter()
