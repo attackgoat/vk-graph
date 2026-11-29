@@ -3720,11 +3720,13 @@ impl Submission {
                     let attachment = &mut attachments[attachment_idx];
                     attachment.format = state.attachment.format;
                     attachment.sample_count = state.attachment.sample_count;
-                    attachment.store_op = if state.store == StoreOp::Store {
-                        vk::AttachmentStoreOp::STORE
-                    } else {
-                        vk::AttachmentStoreOp::DONT_CARE
-                    };
+                    // Resolve declarations implicitly store their destination.
+                    attachment.store_op =
+                        if state.store == StoreOp::Store || state.resolve.is_some() {
+                            vk::AttachmentStoreOp::STORE
+                        } else {
+                            vk::AttachmentStoreOp::DONT_CARE
+                        };
                     attachment.final_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
                 }
 
@@ -13097,6 +13099,40 @@ mod test {
     }
 
     #[test]
+    fn color_resolve_stores_destination_independently_of_source() {
+        let mut exec = SubpassFixture::color_attachment_exec(LoadOp::DontCare);
+        let source = exec.attachments.color_attachment_mut(0).unwrap();
+        let destination = Attachment {
+            target: 2,
+            ..source.attachment
+        };
+        source.attachment.sample_count = SampleCount::Type4;
+        source.store = StoreOp::DontCare;
+        exec.attachments.set_color_attachment(
+            1,
+            ColorAttachment {
+                attachment: destination,
+                load: LoadOp::DontCare,
+                store: StoreOp::DontCare,
+                resolve: Some(ColorResolve {
+                    attachment: destination,
+                    src_attachment_idx: 0,
+                }),
+                is_input: false,
+                is_attachment: false,
+            },
+        );
+
+        let pass = SubpassFixture::subpass_command(vec![exec]);
+        let (info, _) = SubpassFixture::plan_subpasses(&pass);
+        assert_eq!(
+            info.attachments[0].store_op,
+            vk::AttachmentStoreOp::DONT_CARE
+        );
+        assert_eq!(info.attachments[1].store_op, vk::AttachmentStoreOp::STORE);
+    }
+
+    #[test]
     fn input_resolve_and_opaque_stream_executions_do_not_coalesce() {
         let base = SubpassFixture::color_attachment_exec(LoadOp::Load);
         let mut input = base.clone();
@@ -18691,7 +18727,11 @@ mod test {
                         } else {
                             LoadOp::Load
                         },
-                        StoreOp::Store,
+                        if index == 0 {
+                            StoreOp::Store
+                        } else {
+                            StoreOp::DontCare
+                        },
                     )
                     .color_attachment_resolve_image(0, 1, color_resolve)
                     .depth_stencil_attachment_image(
@@ -18715,12 +18755,6 @@ mod test {
                             .draw(3, 1, 0, 0);
                     })
                     .end_cmd();
-                // Retain the resolve for readback without binding its 1x image as a 4x color output.
-                graph.cmds.last_mut().unwrap().execs[0]
-                    .attachments
-                    .color_attachment_mut(1)
-                    .unwrap()
-                    .store = StoreOp::Store;
             }
             SubpassFixture::readback(&mut graph, color_resolve.into(), &output);
             let mut submission = graph.finalize();
@@ -18729,6 +18763,10 @@ mod test {
             let recording = &submission.recorded_commands[0];
             assert_eq!(&*recording.exec_subpasses, &[0, 1]);
             let info = &recording.render_pass.as_ref().unwrap().info;
+            assert_eq!(
+                info.attachments[0].store_op,
+                vk::AttachmentStoreOp::DONT_CARE
+            );
             assert_eq!(info.attachments[1].store_op, vk::AttachmentStoreOp::STORE);
             for subpass in &info.subpasses {
                 assert_eq!(subpass.color_attachments[0].attachment, 0);
