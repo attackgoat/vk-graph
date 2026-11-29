@@ -2162,6 +2162,63 @@ impl RecordingOwnership {
     }
 }
 
+#[derive(Default)]
+struct RenderPassMergeAttachments {
+    color: SmallVec<[Option<Attachment>; 8]>,
+    depth_stencil: Option<Attachment>,
+    depth_stencil_resolve: Option<Attachment>,
+}
+
+impl RenderPassMergeAttachments {
+    // The caller ends the group if a candidate does not fit.
+    fn append(&mut self, cmd: &CommandData, multiview: bool, layers: Option<u32>) -> bool {
+        for exec in &cmd.execs {
+            if Submission::is_multiview(exec.view_mask) != multiview {
+                return false;
+            }
+
+            for (idx, state) in exec.attachments.color_attachments() {
+                let idx = idx as usize;
+                if self.color.len() <= idx {
+                    self.color.resize(idx + 1, None);
+                }
+
+                if !Self::assign(&mut self.color[idx], state.attachment, layers) {
+                    return false;
+                }
+            }
+
+            if let Some(state) = exec.attachments.depth_stencil_attachment() {
+                if state.is_attachment
+                    && !Self::assign(&mut self.depth_stencil, state.attachment, layers)
+                {
+                    return false;
+                }
+
+                if let Some(resolve) = state.resolve
+                    && !Self::assign(&mut self.depth_stencil_resolve, resolve.attachment, layers)
+                {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    fn assign(slot: &mut Option<Attachment>, attachment: Attachment, layers: Option<u32>) -> bool {
+        // A framebuffer slot has one image view for the entire render pass.
+        layers.is_none_or(|layers| layers == attachment.array_layer_count)
+            && Submission::attachments_are_exact(*slot.get_or_insert(attachment), attachment)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RenderPassMergeImageLayout {
+    Attachment,
+    Fixed(vk::ImageLayout),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResourceSetSynchronization {
     DeferredToOuterBoundary,
@@ -2699,114 +2756,6 @@ impl Submission {
             submit_retained: Vec::new(),
             touched_image_sets,
         }
-    }
-
-    #[profiling::function]
-    fn allow_merge_passes(lhs: &CommandData, rhs: &CommandData) -> bool {
-        let lhs_pipeline = Submission::first_graphic_pipeline(lhs);
-        if lhs_pipeline.is_none() {
-            trace!("  {} is not graphics", lhs.name());
-
-            return false;
-        }
-
-        let rhs_pipeline = Submission::first_graphic_pipeline(rhs);
-        if rhs_pipeline.is_none() {
-            trace!("  {} is not graphics", rhs.name());
-
-            return false;
-        }
-
-        let lhs_pipeline = unsafe { lhs_pipeline.unwrap_unchecked() };
-        let rhs_pipeline = unsafe { rhs_pipeline.unwrap_unchecked() };
-
-        // Must be same general rasterization modes
-        let lhs_info = lhs_pipeline.inner.info;
-        let rhs_info = rhs_pipeline.inner.info;
-        if lhs_info.blend != rhs_info.blend
-            || lhs_info.cull_mode != rhs_info.cull_mode
-            || lhs_info.front_face != rhs_info.front_face
-            || lhs_info.polygon_mode != rhs_info.polygon_mode
-            || lhs_info.samples != rhs_info.samples
-        {
-            trace!("  different rasterization modes",);
-
-            return false;
-        }
-
-        let rhs = rhs.execs.first();
-
-        // Commands without executions are filtered before scheduling.
-        debug_assert!(rhs.is_some());
-
-        let rhs = unsafe { rhs.unwrap_unchecked() };
-
-        let mut common_color_attachment = false;
-        let mut common_depth_attachment = false;
-
-        // Now we need to know what the subpasses (we may have prior merges) wrote
-        for lhs in lhs.execs.iter().rev() {
-            // Multiview subpasses cannot be combined with non-multiview subpasses
-            if Submission::is_multiview(lhs.view_mask) != Submission::is_multiview(rhs.view_mask) {
-                trace!("  incompatible multiview");
-
-                return false;
-            }
-
-            // Compare individual color attachments for compatibility
-            for (attachment_idx, lhs_attachment) in lhs.attachments.color_attachments() {
-                let rhs_attachment = rhs
-                    .attachments
-                    .color_attachment(attachment_idx)
-                    .map(|state| state.attachment);
-
-                if !Attachment::are_compatible(Some(lhs_attachment.attachment), rhs_attachment) {
-                    trace!("  incompatible color attachments");
-
-                    return false;
-                }
-
-                common_color_attachment = true;
-            }
-
-            // Compare depth/stencil attachments for compatibility
-            let lhs_depth_stencil = lhs
-                .attachments
-                .depth_stencil_attachment()
-                .map(|state| state.attachment);
-
-            let rhs_depth_stencil = rhs
-                .attachments
-                .depth_stencil_attachment()
-                .map(|state| state.attachment);
-
-            if !Attachment::are_compatible(lhs_depth_stencil, rhs_depth_stencil) {
-                trace!("  incompatible depth/stencil attachments");
-
-                return false;
-            }
-
-            common_depth_attachment |= lhs_depth_stencil.is_some() && rhs_depth_stencil.is_some();
-        }
-
-        // Keep color and depth on tile
-        if common_color_attachment || common_depth_attachment {
-            trace!("  merging due to common image");
-
-            return true;
-        }
-
-        // Keep input on tile
-        if !rhs_pipeline.inner.input_attachments.is_empty() {
-            trace!("  merging due to subpass input");
-
-            return true;
-        }
-
-        trace!("  not merging");
-
-        // No reason to merge, so don't
-        false
     }
 
     #[cfg(feature = "checked")]
@@ -3720,11 +3669,13 @@ impl Submission {
                     let attachment = &mut attachments[attachment_idx];
                     attachment.format = state.attachment.format;
                     attachment.sample_count = state.attachment.sample_count;
-                    attachment.store_op = if state.store == StoreOp::Store {
-                        vk::AttachmentStoreOp::STORE
-                    } else {
-                        vk::AttachmentStoreOp::DONT_CARE
-                    };
+                    // Resolve declarations implicitly store their destination.
+                    attachment.store_op =
+                        if state.store == StoreOp::Store || state.resolve.is_some() {
+                            vk::AttachmentStoreOp::STORE
+                        } else {
+                            vk::AttachmentStoreOp::DONT_CARE
+                        };
                     attachment.final_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
                 }
 
@@ -3835,6 +3786,8 @@ impl Submission {
                 attachment.final_layout = attachment.initial_layout;
             }
         }
+
+        let mut correlated_view_masks = SmallVec::<[u32; 4]>::new();
 
         // Add subpasses
         for (exec, graphics) in pass.execs.iter().zip(graphics) {
@@ -3957,10 +3910,24 @@ impl Submission {
             }
 
             subpass_info.view_mask = exec.view_mask;
-            subpass_info.correlated_view_mask = exec.correlated_view_mask;
+
+            // Correlation hints apply to the whole render pass. Vulkan requires disjoint masks.
+            let mut mask = exec.correlated_view_mask;
+            if exec.view_mask != 0 && mask != 0 {
+                correlated_view_masks.retain(|previous| {
+                    if *previous & mask == 0 {
+                        return true;
+                    }
+
+                    mask |= *previous;
+                    false
+                });
+                correlated_view_masks.push(mask);
+            }
 
             subpasses.push(subpass_info);
         }
+        correlated_view_masks.sort_unstable();
 
         let exec_subpasses = Self::coalesce_subpasses(pass, graphics, &mut subpasses);
         Self::rebuild_preserve_attachments(&mut subpasses);
@@ -3970,6 +3937,7 @@ impl Submission {
         (
             RenderPassInfo {
                 attachments,
+                correlated_view_masks,
                 dependencies,
                 subpasses,
             },
@@ -4227,6 +4195,95 @@ impl Submission {
         bindings[attachment.target]
             .as_image()
             .expect("invalid attachment target image")
+    }
+
+    // Only framebuffer subresources have layout transitions described by subpass attachments.
+    // Other subresources keep one layout for the whole render pass.
+    fn extend_merge_image_layouts(
+        cmd: &CommandData,
+        resources: &[AnyResource],
+        layouts: &mut HashMap<NodeIndex, DenseMap<Option<RenderPassMergeImageLayout>>>,
+    ) -> bool {
+        let mut assign = |node: NodeIndex, range, layout| {
+            let info = resources[node].expect_image_info();
+            layouts
+                .entry(node)
+                .or_insert_with(|| DenseMap::new(info, None))
+                .swap(Some(layout), info.resolve_subresource_counts(range))
+                .all(|(previous, _)| previous.is_none_or(|previous| previous == layout))
+        };
+
+        for exec in &cmd.execs {
+            let depth = exec.attachments.depth_stencil_attachment();
+            let framebuffer_attachments = exec
+                .attachments
+                .color_attachments()
+                .map(|(_, state)| state.attachment)
+                .chain(
+                    depth
+                        .filter(|state| state.is_attachment)
+                        .map(|state| state.attachment),
+                )
+                .chain(
+                    depth
+                        .and_then(|state| state.resolve)
+                        .map(|resolve| resolve.attachment),
+                )
+                .collect::<SmallVec<[Attachment; 10]>>();
+            for attachment in &framebuffer_attachments {
+                let info = resources[attachment.target].expect_image_info();
+                if !assign(
+                    attachment.target,
+                    attachment.image_view_info(info).into(),
+                    RenderPassMergeImageLayout::Attachment,
+                ) {
+                    return false;
+                }
+            }
+
+            for (node, accesses) in exec.accesses.iter() {
+                for access in accesses {
+                    let SubresourceRange::Image(range) = access.subresource else {
+                        continue;
+                    };
+                    let info = resources[node].expect_image_info();
+                    let range = info.resolve_subresource_counts(range);
+
+                    let layout = match access.access {
+                        AccessType::ColorAttachmentRead
+                        | AccessType::ColorAttachmentReadWrite
+                        | AccessType::ColorAttachmentWrite
+                        | AccessType::DepthStencilAttachmentRead
+                        | AccessType::DepthStencilAttachmentReadWrite
+                        | AccessType::DepthStencilAttachmentWrite
+                        | AccessType::DepthAttachmentWriteStencilReadOnly
+                        | AccessType::StencilAttachmentWriteDepthReadOnly
+                        | AccessType::FragmentShaderReadColorInputAttachment
+                        | AccessType::FragmentShaderReadDepthStencilInputAttachment
+                            if framebuffer_attachments.iter().any(|attachment| {
+                                attachment.target == node
+                                    && image_subresource_range_contains(
+                                        info.resolve_subresource_counts(
+                                            attachment.image_view_info(info).into(),
+                                        ),
+                                        range,
+                                    )
+                            }) =>
+                        {
+                            continue;
+                        }
+                        access => access_type_to_layout(access),
+                    };
+                    if let Some(layout) = layout
+                        && !assign(node, range, RenderPassMergeImageLayout::Fixed(layout))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        true
     }
 
     fn first_graphic_pipeline(pass: &CommandData) -> Option<&GraphicsPipeline> {
@@ -4606,6 +4663,71 @@ impl Submission {
             .dst_access_mask(dst_access_mask)
     }
 
+    #[profiling::function]
+    fn mergeable_command_count(
+        first: &CommandData,
+        upcoming: &[usize],
+        cmds: &[Option<CommandData>],
+        resources: &[AnyResource],
+    ) -> usize {
+        if upcoming.is_empty() {
+            return 0;
+        }
+
+        if Self::first_graphic_pipeline(first).is_none() {
+            return 0;
+        }
+        let first_exec = first.expect_first_exec();
+        let multiview = Self::is_multiview(first_exec.view_mask);
+        let layers = (!multiview).then(|| {
+            first_exec
+                .attachments
+                .color_attachments()
+                .map(|(_, state)| state.attachment)
+                .chain(
+                    first_exec
+                        .attachments
+                        .depth_stencil_attachment()
+                        .filter(|state| state.is_attachment)
+                        .map(|state| state.attachment),
+                )
+                .next()
+                .map_or(1, |attachment| attachment.array_layer_count)
+        });
+        let mut attachments = RenderPassMergeAttachments::default();
+        let mut image_layouts = HashMap::new();
+        if !attachments.append(first, multiview, layers)
+            || !Self::extend_merge_image_layouts(first, resources, &mut image_layouts)
+        {
+            return 0;
+        }
+
+        let extent = Self::render_extent(resources, first);
+        let has_color = !attachments.color.is_empty();
+        let has_depth = attachments.depth_stencil.is_some();
+        upcoming
+            .iter()
+            .take_while(|&&cmd_idx| {
+                let other = cmds[cmd_idx].as_ref().expect("missing scheduled cmd");
+                let Some(pipeline) = Self::first_graphic_pipeline(other) else {
+                    return false;
+                };
+                let other_exec = other.expect_first_exec();
+                let shares_depth =
+                    has_depth && other_exec.attachments.depth_stencil_attachment().is_some();
+                let has_input = !pipeline.inner.input_attachments.is_empty();
+                if !(has_color || shares_depth || has_input)
+                    || Self::render_extent(resources, other) != extent
+                    || !attachments.append(other, multiview, layers)
+                {
+                    return false;
+                }
+
+                Self::extend_merge_image_layouts(other, resources, &mut image_layouts)
+            })
+            .count()
+    }
+
     // Merge contiguous scheduled graphics commands with compatible attachments. Scheduled command
     // order is final during this function.
     #[profiling::function]
@@ -4635,24 +4757,13 @@ impl Submission {
 
                 // Find candidates
                 let merge_start = schedule_idx + 1;
-                let mut merge_end = merge_start;
-                while merge_end < schedule.len() {
-                    let other = cmds[schedule[merge_end]]
-                        .as_ref()
-                        .expect("missing scheduled cmd");
-
-                    debug!(
-                        "attempting to merge [{schedule_idx}: {}] with [{merge_end}: {}]",
-                        cmd.name(),
-                        other.name()
+                let merge_end = merge_start
+                    + Self::mergeable_command_count(
+                        &cmd,
+                        &schedule[merge_start..],
+                        cmds,
+                        &self.graph.resources,
                     );
-
-                    if Self::allow_merge_passes(&cmd, other) {
-                        merge_end += 1;
-                    } else {
-                        break;
-                    }
-                }
 
                 if log_enabled!(Trace) && merge_start != merge_end {
                     trace!(
@@ -7071,7 +7182,7 @@ impl Submission {
                     .map(|state| state.attachment),
             )
             .map(|attachment| {
-                let info = Self::expect_attachment_image(bindings, &attachment).info;
+                let info = bindings[attachment.target].expect_image_info();
 
                 (
                     info.width >> attachment.base_mip_level,
@@ -9520,7 +9631,7 @@ mod test {
             descriptor_set::{DescriptorSet, DescriptorSetInfo, DescriptorSetUpdateInfo},
             device::Device,
             fence::Fence,
-            graphics::{DepthStencilInfo, GraphicsPipeline, GraphicsPipelineInfo},
+            graphics::{BlendInfo, DepthStencilInfo, GraphicsPipeline, GraphicsPipelineInfo},
             image::{Image, ImageAccessSet, ImageInfo, SampleCount},
             render_pass::{RenderPassInfo, SubpassDependency, SubpassInfo},
             sync::{self, AccessType, BufferBarrier, GlobalBarrier},
@@ -10234,9 +10345,16 @@ mod test {
         }
 
         fn test_triangle_pipeline(device: &Device) -> Result<GraphicsPipeline, DriverError> {
+            Self::test_triangle_pipeline_with_info(device, GraphicsPipelineInfo::default())
+        }
+
+        fn test_triangle_pipeline_with_info(
+            device: &Device,
+            info: impl Into<GraphicsPipelineInfo>,
+        ) -> Result<GraphicsPipeline, DriverError> {
             GraphicsPipeline::create(
                 device,
-                GraphicsPipelineInfo::default(),
+                info,
                 [
                     glsl!(
                         r#"
@@ -13098,6 +13216,40 @@ mod test {
     }
 
     #[test]
+    fn color_resolve_stores_destination_independently_of_source() {
+        let mut exec = SubpassFixture::color_attachment_exec(LoadOp::DontCare);
+        let source = exec.attachments.color_attachment_mut(0).unwrap();
+        let destination = Attachment {
+            target: 2,
+            ..source.attachment
+        };
+        source.attachment.sample_count = SampleCount::Type4;
+        source.store = StoreOp::DontCare;
+        exec.attachments.set_color_attachment(
+            1,
+            ColorAttachment {
+                attachment: destination,
+                load: LoadOp::DontCare,
+                store: StoreOp::DontCare,
+                resolve: Some(ColorResolve {
+                    attachment: destination,
+                    src_attachment_idx: 0,
+                }),
+                is_input: false,
+                is_attachment: false,
+            },
+        );
+
+        let pass = SubpassFixture::subpass_command(vec![exec]);
+        let (info, _) = SubpassFixture::plan_subpasses(&pass);
+        assert_eq!(
+            info.attachments[0].store_op,
+            vk::AttachmentStoreOp::DONT_CARE
+        );
+        assert_eq!(info.attachments[1].store_op, vk::AttachmentStoreOp::STORE);
+    }
+
+    #[test]
     fn input_resolve_and_opaque_stream_executions_do_not_coalesce() {
         let base = SubpassFixture::color_attachment_exec(LoadOp::Load);
         let mut input = base.clone();
@@ -14375,6 +14527,194 @@ mod test {
     }
 
     #[test]
+    fn render_pass_merge_checks_slots_introduced_by_later_commands() {
+        let first = SubpassFixture::color_attachment_exec(LoadOp::Load);
+        let mut views = super::RenderPassMergeAttachments::default();
+        assert!(views.append(
+            &SubpassFixture::subpass_command(vec![first.clone()]),
+            false,
+            Some(1)
+        ));
+
+        let mut second = first.clone();
+        let mut late = second.attachments.color_attachment(0).copied().unwrap();
+        late.attachment.target = 2;
+        second.attachments.set_color_attachment(1, late);
+        assert!(views.append(
+            &SubpassFixture::subpass_command(vec![second]),
+            false,
+            Some(1)
+        ));
+
+        let mut third = first;
+        late.attachment.target = 3;
+        third.attachments.set_color_attachment(1, late);
+        assert!(!views.append(
+            &SubpassFixture::subpass_command(vec![third]),
+            false,
+            Some(1)
+        ));
+    }
+
+    #[test]
+    fn render_pass_merge_checks_sampled_framebuffer_subresources() {
+        let attachment = SubpassFixture::color_attachment_exec(LoadOp::Load);
+        let attachment_node = attachment
+            .attachments
+            .color_attachment(0)
+            .unwrap()
+            .attachment
+            .target;
+        let attachment = SubpassFixture::subpass_command(vec![attachment]);
+
+        let info = ImageInfo::image_2d(
+            2,
+            2,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        )
+        .into_builder()
+        .mip_level_count(2)
+        .build();
+        let resources = vec![AnyResource::ImageArg(info); attachment_node + 1];
+
+        for (range, compatible) in [
+            (color_subresource_range(0..1, 0..1), false),
+            (color_subresource_range(0..1, 1..2), true),
+        ] {
+            let mut sampled = Execution::default();
+            sampled.accesses.push(
+                attachment_node,
+                SubresourceAccess {
+                    access: AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer,
+                    subresource: SubresourceRange::Image(range),
+                },
+            );
+            let sampled = SubpassFixture::subpass_command(vec![sampled]);
+
+            for (first, second) in [(&attachment, &sampled), (&sampled, &attachment)] {
+                let mut layouts = std::collections::HashMap::new();
+                assert!(Submission::extend_merge_image_layouts(
+                    first,
+                    &resources,
+                    &mut layouts
+                ));
+                assert_eq!(
+                    Submission::extend_merge_image_layouts(second, &resources, &mut layouts),
+                    compatible,
+                    "{range:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_pass_merge_tracks_image_layouts_per_subresource() {
+        let command = |access, range| {
+            let mut exec = Execution::default();
+            exec.accesses.push(
+                0,
+                SubresourceAccess {
+                    access,
+                    subresource: SubresourceRange::Image(range),
+                },
+            );
+            SubpassFixture::subpass_command(vec![exec])
+        };
+        let first = color_subresource_range(0..1, 0..1);
+        for (first, second, compatible) in [
+            (first, first, false),
+            (first, color_subresource_range(0..1, 1..2), true),
+            (first, color_subresource_range(1..2, 0..1), true),
+            (
+                color_subresource_range(0..1, 0..2),
+                color_subresource_range(0..1, 1..3),
+                false,
+            ),
+            (
+                color_subresource_range(0..2, 0..1),
+                color_subresource_range(1..3, 0..1),
+                false,
+            ),
+            (
+                first,
+                color_subresource_range(0..1, 1..2).level_count(vk::REMAINING_MIP_LEVELS),
+                true,
+            ),
+            (
+                color_subresource_range(0..1, 3..4),
+                color_subresource_range(0..1, 1..2).level_count(vk::REMAINING_MIP_LEVELS),
+                false,
+            ),
+            (
+                first,
+                color_subresource_range(1..2, 0..1).layer_count(vk::REMAINING_ARRAY_LAYERS),
+                true,
+            ),
+            (
+                color_subresource_range(3..4, 0..1),
+                color_subresource_range(1..2, 0..1).layer_count(vk::REMAINING_ARRAY_LAYERS),
+                false,
+            ),
+            (
+                first.aspect_mask(vk::ImageAspectFlags::DEPTH),
+                first.aspect_mask(vk::ImageAspectFlags::STENCIL),
+                true,
+            ),
+            (
+                first.aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
+                first.aspect_mask(vk::ImageAspectFlags::STENCIL),
+                false,
+            ),
+        ] {
+            let format = if first.aspect_mask == vk::ImageAspectFlags::COLOR {
+                vk::Format::R8G8B8A8_UNORM
+            } else {
+                vk::Format::D32_SFLOAT_S8_UINT
+            };
+            let info = ImageInfo::image_2d(8, 8, format, vk::ImageUsageFlags::SAMPLED)
+                .into_builder()
+                .array_layer_count(4)
+                .mip_level_count(4)
+                .build();
+            let resources = [AnyResource::ImageArg(info)];
+            let storage = AccessType::FragmentShaderWrite;
+            let sampled = AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer;
+            for (first_range, second_range) in [(first, second), (second, first)] {
+                for (first_access, second_access) in [
+                    (storage, sampled),
+                    (sampled, storage),
+                    (storage, storage),
+                    (sampled, sampled),
+                ] {
+                    let mut layouts = std::collections::HashMap::new();
+                    assert!(Submission::extend_merge_image_layouts(
+                        &command(first_access, first_range),
+                        &resources,
+                        &mut layouts,
+                    ));
+                    assert_eq!(
+                        Submission::extend_merge_image_layouts(
+                            &command(second_access, second_range),
+                            &resources,
+                            &mut layouts,
+                        ),
+                        compatible || first_access == second_access,
+                        "{first_range:?} {first_access:?} -> {second_range:?} {second_access:?}",
+                    );
+                    if compatible && first_access != second_access {
+                        assert!(!Submission::extend_merge_image_layouts(
+                            &command(second_access, first_range),
+                            &resources,
+                            &mut layouts,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn physical_grouping_matches_actual_roles_layouts_samples_and_multiview_metadata() {
         let pass = SubpassFixture::subpass_command(vec![
             SubpassFixture::color_attachment_exec(
@@ -14395,7 +14735,6 @@ mod test {
             |s| s.color_resolve_attachments[0] = s.color_attachments[0],
             |s| s.depth_stencil_attachment = Some(s.color_attachments[0]),
             |s| s.view_mask = 3,
-            |s| s.correlated_view_mask = 3,
         ];
         for mutate in mutations {
             let mut logical = vec![info.subpasses[0].clone(); 2];
@@ -14435,12 +14774,14 @@ mod test {
         let (info, mapping) = SubpassFixture::plan_subpasses(&pass);
         assert_eq!(&*mapping, &[0, 0]);
         assert_eq!(info.subpasses[0].view_mask, 3);
-        assert_eq!(info.subpasses[0].correlated_view_mask, 3);
+        assert_eq!(info.correlated_view_masks.as_slice(), &[3]);
         pass.execs[1].view_mask = 1;
         assert_eq!(&*SubpassFixture::plan_subpasses(&pass).1, &[0, 1]);
         pass.execs[1].view_mask = 3;
         pass.execs[1].correlated_view_mask = 1;
-        assert_eq!(&*SubpassFixture::plan_subpasses(&pass).1, &[0, 1]);
+        let (overlapping, mapping) = SubpassFixture::plan_subpasses(&pass);
+        assert_eq!(&*mapping, &[0, 0]);
+        assert_eq!(overlapping, info);
     }
 
     #[test]
@@ -14576,6 +14917,22 @@ mod test {
             Submission::input_attachment_descriptor(&pass, &mapping, &info, 4, 0);
         assert_eq!(attachment.target, 1);
         assert_eq!(layout, info.subpasses[2].input_attachments[0].layout);
+    }
+
+    #[test]
+    fn render_pass_cache_identity_uses_disjoint_view_correlations() {
+        let mut exec = SubpassFixture::color_attachment_exec(LoadOp::Load);
+        exec.view_mask = 0b11_1111;
+        let mut pass = SubpassFixture::subpass_command(vec![exec; 4]);
+        for (exec, mask) in pass.execs.iter_mut().zip([0b11_0000, 0b11, 0b1100, 0b0110]) {
+            exec.correlated_view_mask = mask;
+        }
+
+        let (info, mapping) = SubpassFixture::plan_subpasses(&pass);
+        assert_eq!(&*mapping, &[0, 0, 0, 0]);
+        assert_eq!(info.correlated_view_masks.as_slice(), &[0b1111, 0b11_0000]);
+        pass.execs.reverse();
+        assert_eq!(SubpassFixture::plan_subpasses(&pass).0, info);
     }
 
     #[test]
@@ -18692,7 +19049,11 @@ mod test {
                         } else {
                             LoadOp::Load
                         },
-                        StoreOp::Store,
+                        if index == 0 {
+                            StoreOp::Store
+                        } else {
+                            StoreOp::DontCare
+                        },
                     )
                     .color_attachment_resolve_image(0, 1, color_resolve)
                     .depth_stencil_attachment_image(
@@ -18716,12 +19077,6 @@ mod test {
                             .draw(3, 1, 0, 0);
                     })
                     .end_cmd();
-                // Retain the resolve for readback without binding its 1x image as a 4x color output.
-                graph.cmds.last_mut().unwrap().execs[0]
-                    .attachments
-                    .color_attachment_mut(1)
-                    .unwrap()
-                    .store = StoreOp::Store;
             }
             SubpassFixture::readback(&mut graph, color_resolve.into(), &output);
             let mut submission = graph.finalize();
@@ -18730,6 +19085,10 @@ mod test {
             let recording = &submission.recorded_commands[0];
             assert_eq!(&*recording.exec_subpasses, &[0, 1]);
             let info = &recording.render_pass.as_ref().unwrap().info;
+            assert_eq!(
+                info.attachments[0].store_op,
+                vk::AttachmentStoreOp::DONT_CARE
+            );
             assert_eq!(info.attachments[1].store_op, vk::AttachmentStoreOp::STORE);
             for subpass in &info.subpasses {
                 assert_eq!(subpass.color_attachments[0].attachment, 0);
@@ -18841,7 +19200,7 @@ mod test {
                     graph
                         .begin_cmd()
                         .bind_pipeline(&fixture.pipelines[0])
-                        .multiview(view_mask, view_mask)
+                        .multiview(view_mask, if index == 0 { 0 } else { view_mask })
                         .depth_stencil(
                             DepthStencilInfo::DEPTH_WRITE_LESS
                                 .into_builder()
@@ -18927,9 +19286,14 @@ mod test {
                 );
                 let recording = &submission.recorded_commands[0];
                 assert_eq!(&*recording.exec_subpasses, &[0, 0, 0, 0]);
-                let subpass = &recording.render_pass.as_ref().unwrap().info.subpasses[0];
+                let info = &recording.render_pass.as_ref().unwrap().info;
+                if view_mask == 0 {
+                    assert!(info.correlated_view_masks.is_empty());
+                } else {
+                    assert_eq!(info.correlated_view_masks.as_slice(), &[view_mask]);
+                }
+                let subpass = &info.subpasses[0];
                 assert_eq!(subpass.view_mask, view_mask);
-                assert_eq!(subpass.correlated_view_mask, view_mask);
                 assert!(subpass.depth_stencil_attachment.is_some());
                 submission.recorded_commands.clear();
                 submission.queue_submit(&mut pool, 0, 0)?.wait()?;
@@ -18950,6 +19314,380 @@ mod test {
             }
         }
         drop(device);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_allows_resolve_then_single_sample_draw() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let color_info = ImageInfo::image_2d(
+            2,
+            2,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        );
+        let samples = SampleCount::Type4;
+        let multisample_info = color_info
+            .into_builder()
+            .sample_count(samples)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+            )
+            .build();
+        if !device
+            .physical
+            .image_format_properties(
+                multisample_info.format,
+                multisample_info.image_type,
+                multisample_info.tiling,
+                multisample_info.usage,
+                multisample_info.flags,
+            )?
+            .is_some_and(|properties| properties.sample_counts.contains(samples.into()))
+        {
+            eprintln!("skipping mixed-sample merge regression: transient 4x color unsupported");
+            return Ok(());
+        }
+
+        let multisample = GraphicsPipeline::create(
+            &device,
+            GraphicsPipelineInfo::builder()
+                .samples(samples)
+                .cull_mode(vk::CullModeFlags::NONE),
+            [
+                glsl!(kind: vert, r#"
+                    #version 450
+                    void main() {
+                        vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+                        gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+                    }
+                "#)
+                .as_slice(),
+                glsl!(kind: frag, r#"
+                    #version 450
+                    layout(location = 1) out vec4 color;
+                    void main() {
+                        color = vec4(0.0, 1.0, 0.0, 1.0);
+                    }
+                "#)
+                .as_slice(),
+            ],
+        )?;
+        let overlay = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder()
+                .blend(BlendInfo::ADDITIVE)
+                .cull_mode(vk::CullModeFlags::NONE),
+        )?;
+        let mut pool = HashPool::new(&device);
+        for (layers, view_mask) in [(1, 0), (2, 0b11)] {
+            if layers > 1
+                && (!device.physical.features_v1_1.multiview
+                    || device.physical.properties_v1_1.max_multiview_view_count < layers)
+            {
+                eprintln!("skipping mixed-sample multiview variant: two views unsupported");
+                continue;
+            }
+
+            let mut graph = Graph::new();
+            let msaa = graph.bind_resource(Image::create(
+                &device,
+                multisample_info.into_builder().array_layer_count(layers),
+            )?);
+            let resolved = graph.bind_resource(Image::create(
+                &device,
+                color_info.into_builder().array_layer_count(layers),
+            )?);
+            let output = Arc::new(Buffer::create(
+                &device,
+                BufferInfo::host_mem(2 * 2 * 4, vk::BufferUsageFlags::TRANSFER_DST),
+            )?);
+            graph
+                .begin_cmd()
+                .bind_pipeline(&multisample)
+                .multiview(view_mask, view_mask)
+                .color_attachment_image(1, msaa, LoadOp::CLEAR_BLACK_ALPHA_ZERO, StoreOp::DontCare)
+                .color_attachment_resolve_image(1, 0, resolved)
+                .record_cmd(|cmd| {
+                    cmd.draw(3, 1, 0, 0);
+                });
+            graph
+                .begin_cmd()
+                .bind_pipeline(&overlay)
+                .multiview(view_mask, view_mask)
+                .color_attachment_image(0, resolved, LoadOp::Load, StoreOp::Store)
+                .record_cmd(|cmd| {
+                    cmd.draw(3, 1, 0, 0);
+                });
+            SubpassFixture::readback(&mut graph, resolved.into(), &output);
+
+            let mut submission = graph.finalize();
+            submission.prepare_command_stream(&mut pool)?;
+            assert_eq!(SubpassFixture::subpass_counts(&submission), [2]);
+            assert_eq!(&*submission.recorded_commands[0].exec_subpasses, &[0, 1]);
+            submission.recorded_commands.clear();
+            submission.queue_submit(&mut pool, 0, 0)?.wait()?;
+            let (pixels, _) = Buffer::mapped_slice(&output).as_chunks::<4>();
+            assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_checks_same_sample_image_layouts() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let opaque = SubpassFixture::test_triangle_pipeline(&device)?;
+        let additive = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder().blend(BlendInfo::ADDITIVE),
+        )?;
+        let target = Arc::new(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ),
+        )?);
+        let input = Arc::new(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
+            ),
+        )?);
+        let storage = AccessType::FragmentShaderWrite;
+        let sampled = AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer;
+        for (first_access, second_access, expected_count) in [
+            (storage, storage, 1),
+            (sampled, sampled, 1),
+            (storage, sampled, 2),
+            (sampled, storage, 2),
+        ] {
+            let mut graph = Graph::new();
+            let target = graph.bind_resource(&target);
+            let input = graph.bind_resource(&input);
+            for (pipeline, access) in [(&opaque, first_access), (&additive, second_access)] {
+                graph
+                    .begin_cmd()
+                    .bind_pipeline(pipeline)
+                    .color_attachment_image(0, target, LoadOp::Load, StoreOp::Store)
+                    .resource_access(input, access)
+                    .record_cmd(|_| {});
+            }
+
+            let mut submission = graph.finalize();
+            let mut schedule = vec![0, 1];
+            submission.merge_scheduled_cmds(&mut schedule);
+            assert_eq!(
+                submission.graph.cmds.len(),
+                expected_count,
+                "{first_access:?} -> {second_access:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_preserves_input_with_disjoint_mip_layouts() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let mut pool = HashPool::new(&device);
+        let vertex = glsl!(kind: vert, r#"
+            #version 450
+            void main() {
+                vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+                gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+            }
+        "#);
+        let info = GraphicsPipelineInfo::builder()
+            .cull_mode(vk::CullModeFlags::NONE)
+            .build();
+        let writer = GraphicsPipeline::create(
+            &device,
+            info,
+            [
+                vertex.as_slice(),
+                glsl!(kind: frag, r#"
+                    #version 450
+                    layout(rgba8, binding = 0) writeonly uniform image2D auxiliary;
+                    layout(location = 0) out vec4 color;
+                    void main() {
+                        imageStore(auxiliary, ivec2(gl_FragCoord.xy), vec4(0.0, 0.0, 1.0, 1.0));
+                        color = vec4(1.0, 0.0, 0.0, 1.0);
+                    }
+                "#)
+                .as_slice(),
+            ],
+        )?;
+        let reader = GraphicsPipeline::create(
+            &device,
+            info,
+            [
+                vertex.as_slice(),
+                glsl!(kind: frag, r#"
+                    #version 450
+                    layout(input_attachment_index = 0, binding = 0) uniform subpassInput input_color;
+                    layout(binding = 1) uniform sampler2D auxiliary;
+                    layout(location = 1) out vec4 color;
+                    void main() {
+                        color = subpassLoad(input_color)
+                            + texelFetch(auxiliary, ivec2(gl_FragCoord.xy), 0);
+                    }
+                "#)
+                .as_slice(),
+            ],
+        )?;
+        let mut graph = Graph::new();
+        let input = graph.bind_resource(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+            ),
+        )?);
+        let output = graph.bind_resource(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            ),
+        )?);
+        let auxiliary_info = ImageInfo::image_2d(
+            4,
+            4,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )
+        .into_builder()
+        .mip_level_count(2)
+        .build();
+        let auxiliary = graph.bind_resource(Image::create(&device, auxiliary_info)?);
+        let mip = |level| {
+            auxiliary_info
+                .into_image_view()
+                .into_builder()
+                .base_mip_level(level)
+                .mip_level_count(1)
+                .build()
+        };
+        graph.clear_color_image(auxiliary, [0.0, 1.0, 0.0, 1.0]);
+        graph
+            .begin_cmd()
+            .bind_pipeline(&writer)
+            .color_attachment_image(0, input, LoadOp::CLEAR_BLACK_ALPHA_ZERO, StoreOp::Store)
+            .shader_subresource_access(0, auxiliary, mip(0), AccessType::FragmentShaderWrite)
+            .record_cmd(|cmd| {
+                cmd.draw(3, 1, 0, 0);
+            });
+        graph
+            .begin_cmd()
+            .bind_pipeline(&reader)
+            .color_attachment_image(0, input, LoadOp::Load, StoreOp::DontCare)
+            .color_attachment_image(1, output, LoadOp::CLEAR_BLACK_ALPHA_ZERO, StoreOp::Store)
+            .shader_subresource_access(
+                1,
+                auxiliary,
+                mip(1),
+                AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer,
+            )
+            .record_cmd(|cmd| {
+                cmd.draw(3, 1, 0, 0);
+            });
+        let readback = Arc::new(Buffer::create(
+            &device,
+            BufferInfo::host_mem(16, vk::BufferUsageFlags::TRANSFER_DST),
+        )?);
+        SubpassFixture::readback(&mut graph, output.into(), &readback);
+
+        let mut submission = graph.finalize();
+        submission.prepare_command_stream(&mut pool)?;
+        assert_eq!(SubpassFixture::subpass_counts(&submission), [2]);
+        let recording = submission
+            .recorded_commands
+            .iter()
+            .find(|command| command.render_pass.is_some())
+            .unwrap();
+        assert_eq!(&*recording.exec_subpasses, &[0, 1]);
+        submission.recorded_commands.clear();
+        submission.queue_submit(&mut pool, 0, 0)?.wait()?;
+        let (pixels, _) = Buffer::mapped_slice(&readback).as_chunks::<4>();
+        assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn vulkan_pass_merge_keeps_pipeline_state() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let mut pool = HashPool::new(&device);
+        let culled = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder().cull_mode(vk::CullModeFlags::FRONT_AND_BACK),
+        )?;
+        let additive = SubpassFixture::test_triangle_pipeline_with_info(
+            &device,
+            GraphicsPipelineInfo::builder()
+                .blend(BlendInfo::ADDITIVE)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::CLOCKWISE),
+        )?;
+        let mut graph = Graph::new();
+        let target = graph.bind_resource(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                2,
+                2,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            ),
+        )?);
+        let output = Arc::new(Buffer::create(
+            &device,
+            BufferInfo::host_mem(2 * 2 * 4, vk::BufferUsageFlags::TRANSFER_DST),
+        )?);
+        for (pipeline, load, store) in [
+            (
+                &culled,
+                LoadOp::Clear([0.0, 1.0, 0.0, 1.0].into()),
+                StoreOp::DontCare,
+            ),
+            (&additive, LoadOp::Load, StoreOp::Store),
+        ] {
+            graph
+                .begin_cmd()
+                .bind_pipeline(pipeline)
+                .color_attachment_image(0, target, load, store)
+                .record_cmd(|cmd| {
+                    cmd.draw(3, 1, 0, 0);
+                });
+        }
+        SubpassFixture::readback(&mut graph, target.into(), &output);
+
+        let mut submission = graph.finalize();
+        submission.prepare_command_stream(&mut pool)?;
+        assert_eq!(SubpassFixture::subpass_counts(&submission), [1]);
+        submission.recorded_commands.clear();
+        submission.queue_submit(&mut pool, 0, 0)?.wait()?;
+
+        // The first triangle is culled; the second adds red to the green clear.
+        let (pixels, _) = Buffer::mapped_slice(&output).as_chunks::<4>();
+        assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
+
         Ok(())
     }
 

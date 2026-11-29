@@ -463,6 +463,7 @@ impl Attachment {
         }
     }
 
+    #[cfg(feature = "checked")]
     fn are_compatible(lhs: Option<Self>, rhs: Option<Self>) -> bool {
         // Two attachment references are compatible if they have matching format and sample
         // count, or are both VK_ATTACHMENT_UNUSED or the pointer that would contain the

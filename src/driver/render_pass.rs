@@ -9,6 +9,7 @@ use {
     },
     ash::vk::{self, Handle},
     log::{trace, warn},
+    smallvec::SmallVec,
     std::{
         collections::{HashMap, hash_map::Entry},
         slice,
@@ -138,16 +139,6 @@ impl RenderPass {
             .copied()
             .map(Into::into)
             .collect::<Box<_>>();
-        let correlated_view_masks = if info.subpasses.iter().any(|subpass| subpass.view_mask != 0) {
-            {
-                info.subpasses
-                    .iter()
-                    .map(|subpass| subpass.correlated_view_mask)
-                    .collect::<Box<_>>()
-            }
-        } else {
-            Default::default()
-        };
         let dependencies = info
             .dependencies
             .iter()
@@ -242,7 +233,7 @@ impl RenderPass {
             device.create_render_pass2(
                 &vk::RenderPassCreateInfo2::default()
                     .attachments(&attachments)
-                    .correlated_view_masks(&correlated_view_masks)
+                    .correlated_view_masks(&info.correlated_view_masks)
                     .dependencies(&dependencies)
                     .subpasses(&subpasses),
                 None,
@@ -523,8 +514,9 @@ impl Drop for RenderPass {
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct RenderPassInfo {
     pub(crate) attachments: Vec<AttachmentInfo>,
-    pub(crate) subpasses: Vec<SubpassInfo>,
+    pub(crate) correlated_view_masks: SmallVec<[u32; 4]>,
     pub(crate) dependencies: Vec<SubpassDependency>,
+    pub(crate) subpasses: Vec<SubpassInfo>,
 }
 
 /// Specifies depth and stencil resolve modes.
@@ -598,7 +590,6 @@ impl From<SubpassDependency> for vk::SubpassDependency2<'_> {
 pub(crate) struct SubpassInfo {
     pub color_attachments: Vec<AttachmentRef>,
     pub color_resolve_attachments: Vec<AttachmentRef>,
-    pub correlated_view_mask: u32,
     pub depth_stencil_attachment: Option<AttachmentRef>,
     pub depth_stencil_resolve_attachment:
         Option<(AttachmentRef, Option<ResolveMode>, Option<ResolveMode>)>,
@@ -612,7 +603,6 @@ impl SubpassInfo {
         Self {
             color_attachments: Vec::with_capacity(capacity),
             color_resolve_attachments: Vec::with_capacity(capacity),
-            correlated_view_mask: 0,
             depth_stencil_attachment: None,
             depth_stencil_resolve_attachment: None,
             input_attachments: Vec::with_capacity(capacity),
