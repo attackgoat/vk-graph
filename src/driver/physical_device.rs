@@ -114,6 +114,17 @@ pub mod ext {
             }
         }
     }
+
+    /// Support for `VK_EXT_ray_tracing_invocation_reorder`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct RayTracingInvocationReorder {
+        /// Whether the device supports `SPV_EXT_shader_invocation_reorder`.
+        pub ray_tracing_invocation_reorder: bool,
+
+        /// Indicates whether the implementation may reorder shader invocations.
+        /// [`vk::RayTracingInvocationReorderModeEXT::NONE`] still supports hit objects.
+        pub reordering_hint: vk::RayTracingInvocationReorderModeEXT,
+    }
 }
 
 /// Physical-device support types for `VK_KHR_*` extensions.
@@ -531,6 +542,12 @@ pub struct PhysicalDevice {
     /// _Note:_ This field is read-only.
     pub vk_ext_private_data: bool,
 
+    /// `VK_EXT_ray_tracing_invocation_reorder` support when vk-graph can enable its feature
+    /// alongside the `rayTracingPipeline` feature on a logical device.
+    ///
+    /// _Note:_ This field is read-only.
+    pub vk_ext_ray_tracing_invocation_reorder: Option<ext::RayTracingInvocationReorder>,
+
     /// `VK_KHR_acceleration_structure` features and properties, when supported.
     ///
     /// _Note:_ This field is read-only.
@@ -671,6 +688,10 @@ impl PhysicalDevice {
             enabled_ext_names.push(ash_khr::ray_tracing_pipeline::NAME.as_ptr());
         }
 
+        if self.vk_ext_ray_tracing_invocation_reorder.is_some() {
+            enabled_ext_names.push(ash_ext::ray_tracing_invocation_reorder::NAME.as_ptr());
+        }
+
         /*
         The swapchain extension is required for presentation support, so we enable it whenever the
         physical device reports support. Imported instances may already carry the required instance
@@ -737,6 +758,9 @@ impl PhysicalDevice {
         let mut present_wait_features = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
         let mut present_wait2_features = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+        let mut ray_tracing_invocation_reorder_features =
+            vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT::default()
+                .ray_tracing_invocation_reorder(true);
         let mut ray_tracing_pipeline_features =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
         let mut synchronization2_features = vk::PhysicalDeviceSynchronization2Features::default();
@@ -818,6 +842,10 @@ impl PhysicalDevice {
         // Enable only the core 1.4 features exposed by vk-graph.
         if let Some(features_v1_4) = &mut features_v1_4 {
             features = features.push(features_v1_4);
+        }
+
+        if self.vk_ext_ray_tracing_invocation_reorder.is_some() {
+            features = features.push(&mut ray_tracing_invocation_reorder_features);
         }
 
         let device_create_info = vk::DeviceCreateInfo::default()
@@ -969,6 +997,11 @@ impl PhysicalDevice {
             extension_names.contains(vk_extension_name(ash_khr::ray_query::NAME));
         let vk_khr_ray_tracing_pipeline =
             extension_names.contains(vk_extension_name(ash_khr::ray_tracing_pipeline::NAME));
+        let vk_ext_ray_tracing_invocation_reorder = vk_khr_acceleration_structure
+            && vk_khr_ray_tracing_pipeline
+            && extension_names.contains(vk_extension_name(
+                ash_ext::ray_tracing_invocation_reorder::NAME,
+            ));
         let cluster_revision = extension_properties
             .iter()
             .find(|ext| {
@@ -1008,6 +1041,8 @@ impl PhysicalDevice {
             vk::PhysicalDeviceDepthStencilResolveProperties::default();
         let mut opacity_micromap_properties =
             vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
+        let mut ray_tracing_invocation_reorder_properties =
+            vk::PhysicalDeviceRayTracingInvocationReorderPropertiesEXT::default();
         let mut ray_tracing_pipeline_properties =
             vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
         let mut sampler_filter_minmax_properties =
@@ -1028,6 +1063,10 @@ impl PhysicalDevice {
 
         if vk_khr_ray_tracing_pipeline {
             properties = properties.push(&mut ray_tracing_pipeline_properties);
+        }
+
+        if vk_ext_ray_tracing_invocation_reorder {
+            properties = properties.push(&mut ray_tracing_invocation_reorder_properties);
         }
 
         if vk_ext_opacity_micromap {
@@ -1089,6 +1128,8 @@ impl PhysicalDevice {
         let mut present_wait_features = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
         let mut present_wait2_features = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+        let mut ray_tracing_invocation_reorder_features =
+            vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT::default();
         let mut ray_tracing_pipeline_features =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
         let mut synchronization2_features = vk::PhysicalDeviceSynchronization2Features::default();
@@ -1155,6 +1196,10 @@ impl PhysicalDevice {
             features = features.push(&mut ray_tracing_pipeline_features);
         }
 
+        if vk_ext_ray_tracing_invocation_reorder {
+            features = features.push(&mut ray_tracing_invocation_reorder_features);
+        }
+
         if vk_khr_synchronization2 {
             features = features.push(&mut synchronization2_features);
         }
@@ -1195,6 +1240,17 @@ impl PhysicalDevice {
             features: opacity_micromap_features.into(),
             properties: opacity_micromap_properties.into(),
         });
+        let ray_tracing_invocation_reorder =
+            ray_tracing_invocation_reorder_features.ray_tracing_invocation_reorder == vk::TRUE;
+        let vk_ext_ray_tracing_invocation_reorder = (vk_ext_ray_tracing_invocation_reorder
+            && acceleration_structure_features.acceleration_structure == vk::TRUE
+            && ray_tracing_pipeline_features.ray_tracing_pipeline == vk::TRUE
+            && ray_tracing_invocation_reorder)
+            .then(|| ext::RayTracingInvocationReorder {
+                ray_tracing_invocation_reorder,
+                reordering_hint: ray_tracing_invocation_reorder_properties
+                    .ray_tracing_invocation_reorder_reordering_hint,
+            });
         let vk_khr_acceleration_structure =
             vk_khr_acceleration_structure.then(|| khr::AccelerationStructure {
                 features: acceleration_structure_features.into(),
@@ -1250,6 +1306,7 @@ impl PhysicalDevice {
             vk_ext_index_type_uint8,
             vk_ext_opacity_micromap,
             vk_ext_private_data,
+            vk_ext_ray_tracing_invocation_reorder,
             vk_khr_acceleration_structure,
             vk_khr_present_id,
             vk_khr_present_wait,
