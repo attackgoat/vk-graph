@@ -27,8 +27,8 @@ use {
             fence::Fence,
             surface::Surface,
             swapchain::{
-                FIFO_LATEST_READY, PresentInfo, Swapchain, SwapchainError, SwapchainImage,
-                SwapchainInfo, SwapchainInfoBuilder,
+                PresentInfo, Swapchain, SwapchainError, SwapchainImage, SwapchainInfo,
+                SwapchainInfoBuilder,
             },
         },
         node::SwapchainImageNode,
@@ -217,8 +217,8 @@ impl Graphchain {
         let swapchain = &self.read_only.swapchain;
 
         let supports_mode = swapchain.info.present_mode == vk::PresentModeKHR::FIFO
-            || (swapchain.info.present_mode == FIFO_LATEST_READY
-                && self.requested_info.present_mode == FIFO_LATEST_READY
+            || (swapchain.info.present_mode == vk::PresentModeKHR::FIFO_LATEST_READY
+                && self.requested_info.present_mode == vk::PresentModeKHR::FIFO_LATEST_READY
                 && self.presentation_timing_supported());
 
         supports_mode

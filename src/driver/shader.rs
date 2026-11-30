@@ -102,7 +102,7 @@ use {
         descriptor_set_layout::{DescriptorSetLayoutBindingInfo, DescriptorSetLayoutInfo},
         device::Device,
     },
-    ash::vk,
+    ash::vk::{self, TaggedStructure as _},
     derive_builder::{Builder, UninitializedFieldError},
     log::{debug, error, trace, warn},
     ordered_float::OrderedFloat,
@@ -438,7 +438,7 @@ impl Sampler {
                         .max_lod(info.max_lod.0)
                         .border_color(info.border_color)
                         .unnormalized_coordinates(info.unnormalized_coordinates)
-                        .push_next(
+                        .push(
                             &mut vk::SamplerReductionModeCreateInfo::default()
                                 .reduction_mode(info.reduction_mode),
                         ),

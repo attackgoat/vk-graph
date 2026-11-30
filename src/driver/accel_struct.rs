@@ -265,7 +265,7 @@ impl AccelerationStructure {
             khr_acceleration_structure.get_acceleration_structure_build_sizes(
                 build_type,
                 &vk_info,
-                max_primitive_counts,
+                Some(max_primitive_counts),
                 &mut sizes,
             );
         }

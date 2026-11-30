@@ -126,7 +126,7 @@ fn vulkan_validation_settings_control_hazard_detection() -> Result<(), DriverErr
 // Submit synthetic diagnostics through Vulkan itself to exercise the registered callback and
 // pUserData without issuing invalid GPU commands or relying on driver-specific VUIDs.
 fn submit_validation_error(instance: &Instance, message: &CStr) {
-    let debug = debug_utils::Instance::new(Instance::entry(instance), instance);
+    let debug = debug_utils::Instance::load(Instance::entry(instance), instance);
     let data = vk::DebugUtilsMessengerCallbackDataEXT::default()
         .message_id_name(c"VK_GRAPH_TEST_INSTANCE_SCOPED")
         .message(message);

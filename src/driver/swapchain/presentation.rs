@@ -4,12 +4,8 @@ use {
         PresentWaitBackend, PresentationRefresh, SwapchainError, SwapchainGeneration,
         map_swapchain_driver_error,
     },
-    crate::driver::{
-        device::Device,
-        instance::Instance,
-        wsi::{self, raw},
-    },
-    ash::{khr, vk},
+    crate::driver::device::Device,
+    ash::vk::{self, TaggedStructure as _},
     log::warn,
     smallvec::SmallVec,
     std::{
@@ -27,7 +23,7 @@ const TIMING_QUEUE_SIZE: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PresentTimeDomain {
-    kind: raw::TimeDomainKHR,
+    kind: vk::TimeDomainKHR,
     id: u64,
 }
 
@@ -45,32 +41,25 @@ impl PresentClock {
         domain: PresentTimeDomain,
         stage: PresentTimingStage,
     ) -> Result<Option<Self>, vk::Result> {
-        let swapchain_domain = raw::SwapchainCalibratedTimestampInfoEXT {
-            swapchain: wsi::swapchain_handle(swapchain),
-            present_stage: stage.flags(),
-            time_domain_id: domain.id,
-            ..Default::default()
-        };
-        let local_domain = matches!(
+        let mut swapchain_domain = vk::SwapchainCalibratedTimestampInfoEXT::default()
+            .swapchain(swapchain)
+            .present_stage(stage.flags())
+            .time_domain_id(domain.id);
+        let mut info = vk::CalibratedTimestampInfoKHR::default().time_domain(domain.kind);
+        if matches!(
             domain.kind,
-            raw::TimeDomainKHR::SWAPCHAIN_LOCAL_EXT | raw::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT
-        );
-        let info = raw::CalibratedTimestampInfoKHR {
-            next: if local_domain {
-                ptr::from_ref(&swapchain_domain).cast()
-            } else {
-                ptr::null()
-            },
-            time_domain: domain.kind,
-            ..Default::default()
-        };
+            vk::TimeDomainKHR::SWAPCHAIN_LOCAL_EXT | vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT
+        ) {
+            info = info.push(&mut swapchain_domain);
+        }
+
         let functions = Device::presentation_timing(device).expect("missing present timing");
         let mut timestamp = 0;
         let mut max_deviation = 0;
         let start = Instant::now();
         let result = unsafe {
             (functions.calibrate)(
-                wsi::device_handle(device),
+                device.handle(),
                 1,
                 &info,
                 &mut timestamp,
@@ -78,7 +67,7 @@ impl PresentClock {
             )
         };
         let half_query_time = start.elapsed() / 2;
-        wsi::result(result).result()?;
+        result.result()?;
         if timestamp == 0
             || half_query_time.saturating_add(Duration::from_nanos(max_deviation))
                 > MAX_CALIBRATION_UNCERTAINTY
@@ -145,22 +134,19 @@ impl PresentationTiming {
         wait: Option<PresentWaitBackend>,
     ) -> Result<Self, vk::Result> {
         let functions = Device::presentation_timing(device).expect("missing present timing");
-        let physical = &device.physical;
-        let calibrated_timestamps = khr::calibrated_timestamps::Instance::new(
-            Instance::entry(&physical.instance),
-            &physical.instance,
-        );
         let calibratable_domains = unsafe {
-            calibrated_timestamps.get_physical_device_calibrateable_time_domains(physical.handle)?
+            functions
+                .calibrated_timestamps
+                .get_physical_device_calibrateable_time_domains(device.physical.handle)?
         };
-        let result = unsafe {
-            (functions.set_queue_size)(
-                wsi::device_handle(device),
-                wsi::swapchain_handle(swapchain),
+        unsafe {
+            (functions.timing.set_swapchain_present_timing_queue_size_ext)(
+                device.handle(),
+                swapchain,
                 TIMING_QUEUE_SIZE as u32,
             )
-        };
-        wsi::result(result).result()?;
+        }
+        .result()?;
 
         let mut timing = Self {
             calibratable_domains,
@@ -204,14 +190,14 @@ impl PresentationTiming {
         self.last_calibration = Some(Instant::now());
         let functions = Device::presentation_timing(device).expect("missing present timing");
         let query_domains = |properties: &mut _, counter: &mut _| unsafe {
-            wsi::result((functions.domains)(
-                wsi::device_handle(device),
-                wsi::swapchain_handle(swapchain),
+            (functions.timing.get_swapchain_time_domain_properties_ext)(
+                device.handle(),
+                swapchain,
                 properties,
                 counter,
-            ))
+            )
         };
-        let mut properties = raw::SwapchainTimeDomainPropertiesEXT::default();
+        let mut properties = vk::SwapchainTimeDomainPropertiesEXT::default();
         query_domains(&mut properties, &mut self.domains_counter).result()?;
         let count = properties.time_domain_count as usize;
         self.domain = None;
@@ -220,10 +206,11 @@ impl PresentationTiming {
             return Ok(());
         }
 
-        let mut domains = SmallVec::<[raw::TimeDomainKHR; 8]>::from_elem(Default::default(), count);
+        let mut domains = SmallVec::<[vk::TimeDomainKHR; 8]>::from_elem(Default::default(), count);
         let mut ids = SmallVec::<[u64; 8]>::from_elem(0, count);
-        properties.time_domains = domains.as_mut_ptr();
-        properties.time_domain_ids = ids.as_mut_ptr();
+        let mut properties = properties
+            .time_domains(&mut domains)
+            .time_domain_ids(&mut ids);
         // INCOMPLETE means the domain list changed during the query. Use the entries returned
         // and recheck after the next calibration interval or when feedback reports the change.
         match query_domains(&mut properties, &mut self.domains_counter) {
@@ -231,19 +218,17 @@ impl PresentationTiming {
             err => return Err(err),
         }
 
-        domains.truncate(properties.time_domain_count as usize);
+        let count = properties.time_domain_count as usize;
+        domains.truncate(count);
         // Presentation timestamps are nanoseconds. The calibrated QPC and device domains have
         // other units and must not be interpreted as nanoseconds.
         for kind in [
-            raw::TimeDomainKHR::CLOCK_MONOTONIC,
-            raw::TimeDomainKHR::SWAPCHAIN_LOCAL_EXT,
-            raw::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT,
-            raw::TimeDomainKHR::CLOCK_MONOTONIC_RAW,
+            vk::TimeDomainKHR::CLOCK_MONOTONIC,
+            vk::TimeDomainKHR::SWAPCHAIN_LOCAL_EXT,
+            vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT,
+            vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW,
         ] {
-            if !self
-                .calibratable_domains
-                .contains(&vk::TimeDomainKHR::from_raw(kind.as_raw()))
-            {
+            if !self.calibratable_domains.contains(&kind) {
                 continue;
             }
 
@@ -269,7 +254,7 @@ impl PresentationTiming {
         swapchain: vk::SwapchainKHR,
         generation: SwapchainGeneration,
         options: PresentOptions,
-    ) -> Result<Option<raw::PresentTimingInfoEXT>, vk::Result> {
+    ) -> Result<Option<vk::PresentTimingInfoEXT<'static>>, vk::Result> {
         if options.collect_timing && self.queued == TIMING_QUEUE_SIZE {
             self.poll(device, swapchain, generation)?;
         } else {
@@ -289,19 +274,19 @@ impl PresentationTiming {
             return Ok(None);
         }
 
-        Ok(Some(raw::PresentTimingInfoEXT {
+        Ok(Some(vk::PresentTimingInfoEXT {
             flags: if target_time != 0 && options.nearest_refresh_cycle {
-                raw::PresentTimingInfoFlagsEXT::PRESENT_AT_NEAREST_REFRESH_CYCLE
+                vk::PresentTimingInfoFlagsEXT::PRESENT_AT_NEAREST_REFRESH_CYCLE
             } else {
-                raw::PresentTimingInfoFlagsEXT::empty()
+                vk::PresentTimingInfoFlagsEXT::empty()
             },
             target_time,
             time_domain_id: domain.id,
             present_stage_queries: if collect {
                 // Queue-end still yields a completed report for a dropped image.
-                self.stage.flags() | raw::PresentStageFlagsEXT::QUEUE_OPERATIONS_END
+                self.stage.flags() | vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END
             } else {
-                raw::PresentStageFlagsEXT::empty()
+                vk::PresentStageFlagsEXT::empty()
             },
             target_time_domain_present_stage: self.stage.flags(),
             ..Default::default()
@@ -324,27 +309,27 @@ impl PresentationTiming {
         }
 
         let functions = Device::presentation_timing(device).expect("missing present timing");
-        let info = raw::PastPresentationTimingInfoEXT {
-            swapchain: wsi::swapchain_handle(swapchain),
-            flags: raw::PastPresentationTimingFlagsEXT::ALLOW_OUT_OF_ORDER_RESULTS,
-            ..Default::default()
-        };
+        let info = vk::PastPresentationTimingInfoEXT::default()
+            .swapchain(swapchain)
+            .flags(vk::PastPresentationTimingFlagsEXT::ALLOW_OUT_OF_ORDER_RESULTS);
         // At most two stages (the selected display stage and queue-end) are requested per present.
-        let mut stage_times = [[raw::PresentStageTimeEXT::default(); 2]; TIMING_QUEUE_SIZE];
-        let mut reports = [raw::PastPresentationTimingEXT::default(); TIMING_QUEUE_SIZE];
+        let mut stage_times = [[vk::PresentStageTimeEXT::default(); 2]; TIMING_QUEUE_SIZE];
+        let mut reports = [vk::PastPresentationTimingEXT::default(); TIMING_QUEUE_SIZE];
         for (report, stages) in reports.iter_mut().zip(&mut stage_times) {
             report.present_stage_count = stages.len() as u32;
-            report.present_stages = stages.as_mut_ptr();
+            report.p_present_stages = stages.as_mut_ptr();
         }
 
-        let mut properties = raw::PastPresentationTimingPropertiesEXT {
-            presentation_timing_count: reports.len() as u32,
-            presentation_timings: reports.as_mut_ptr(),
-            ..Default::default()
+        let mut properties =
+            vk::PastPresentationTimingPropertiesEXT::default().presentation_timings(&mut reports);
+        let result = unsafe {
+            (functions.timing.get_past_presentation_timing_ext)(
+                device.handle(),
+                &info,
+                &mut properties,
+            )
         };
-        let result =
-            unsafe { (functions.past)(wsi::device_handle(device), &info, &mut properties) };
-        match wsi::result(result) {
+        match result {
             vk::Result::SUCCESS | vk::Result::INCOMPLETE => {}
             err => return Err(err),
         }
@@ -356,11 +341,8 @@ impl PresentationTiming {
             properties.time_domains_counter != self.domains_counter,
         )?;
 
-        for (report, stages) in reports
-            .iter()
-            .zip(&stage_times)
-            .take(properties.presentation_timing_count as usize)
-        {
+        let report_count = properties.presentation_timing_count as usize;
+        for (report, stages) in reports.iter().zip(&stage_times).take(report_count) {
             if report.report_complete != vk::TRUE {
                 continue;
             }
@@ -412,17 +394,17 @@ impl PresentationTiming {
         swapchain: vk::SwapchainKHR,
     ) -> Result<Option<PresentationRefresh>, vk::Result> {
         let functions = Device::presentation_timing(device).expect("missing present timing");
-        let mut properties = raw::SwapchainTimingPropertiesEXT::default();
+        let mut properties = vk::SwapchainTimingPropertiesEXT::default();
         let result = unsafe {
-            (functions.refresh)(
-                wsi::device_handle(device),
-                wsi::swapchain_handle(swapchain),
+            (functions.timing.get_swapchain_timing_properties_ext)(
+                device.handle(),
+                swapchain,
                 &mut properties,
                 ptr::null_mut(),
             )
         };
 
-        match wsi::result(result) {
+        match result {
             vk::Result::SUCCESS => Ok((properties.refresh_duration != 0
                 && properties.refresh_interval != 0)
                 .then(|| PresentationRefresh {
@@ -452,7 +434,7 @@ impl LowLatency {
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let semaphore = unsafe {
             device.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
+                &vk::SemaphoreCreateInfo::default().push(&mut timeline),
                 None,
             )?
         };

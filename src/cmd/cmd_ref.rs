@@ -12,6 +12,7 @@ use {
     },
     ash::vk,
     log::trace,
+    smallvec::SmallVec,
     std::ops::Deref,
 };
 
@@ -203,9 +204,14 @@ impl<'a> CommandRef<'a> {
                 self.resource(node).handle
             });
         let ext = Device::expect_vk_khr_acceleration_structure(&self.cmd.device);
+        let build_range_infos = build_range_infos
+            .iter()
+            .copied()
+            .map(Some)
+            .collect::<SmallVec<[_; 4]>>();
 
         unsafe {
-            ext.cmd_build_acceleration_structures(self.cmd.handle, &vk_infos, build_range_infos);
+            ext.cmd_build_acceleration_structures(self.cmd.handle, &vk_infos, &build_range_infos);
         }
 
         self

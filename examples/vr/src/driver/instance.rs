@@ -2,10 +2,10 @@ use {
     log::{debug, error},
     openxr as xr,
     std::{
-        ffi::c_void,
         fmt::{Debug, Formatter},
         mem::transmute,
         ops::Deref,
+        ptr,
     },
     vk_graph::driver::{
         ash::{
@@ -13,7 +13,7 @@ use {
             vk::{self, Handle as _},
         },
         device::Device,
-        instance::Instance,
+        instance::{ApiVersion, Instance},
         physical_device::PhysicalDevice,
     },
 };
@@ -26,14 +26,6 @@ pub struct XrInstance {
 }
 
 impl XrInstance {
-    const VK_TARGET_VERSION: u32 = vk::make_api_version(
-        0,
-        Self::XR_TARGET_VERSION.major() as _,
-        Self::XR_TARGET_VERSION.minor() as _,
-        0,
-    );
-    const XR_TARGET_VERSION: xr::Version = xr::Version::new(1, 2, 0);
-
     pub fn new() -> Result<Self, InstanceCreateError> {
         #[cfg(feature = "linked")]
         let xr_entry = xr::Entry::linked();
@@ -108,42 +100,60 @@ impl XrInstance {
                 InstanceCreateError::OpenXRUnsupported
             })?;
 
-        if min_api_version_supported > Self::XR_TARGET_VERSION
-            || max_api_version_supported.major() < Self::XR_TARGET_VERSION.major()
-        {
-            error!(
-                "OpenXR runtime requires Vulkan version > {}, < {}.0.0",
-                min_api_version_supported,
-                max_api_version_supported.major() + 1
-            );
-
-            return Err(InstanceCreateError::VulkanUnsupported);
-        }
-
-        let app_info = vk::ApplicationInfo::default().api_version(Self::VK_TARGET_VERSION);
-        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-
         unsafe {
             let entry = ash::Entry::load().map_err(|err| {
                 error!("Vulkan entry point: {err}");
 
                 InstanceCreateError::VulkanUnsupported
             })?;
+            let loader_version = entry
+                .try_enumerate_instance_version()
+                .map_err(|err| {
+                    error!("Vulkan loader version: {err}");
 
-            let get_instance_proc_addr = {
-                type Fn<T> =
-                    unsafe extern "system" fn(T, *const i8) -> Option<unsafe extern "system" fn()>;
-                type AshFn = Fn<vk::Instance>;
-                type OpenXrFn = Fn<*const c_void>;
-                transmute::<AshFn, OpenXrFn>(entry.static_fn().get_instance_proc_addr)
-            };
+                    InstanceCreateError::VulkanUnsupported
+                })?
+                .unwrap_or(vk::API_VERSION_1_0);
+            let loader_version = ApiVersion::try_from(loader_version).map_err(|err| {
+                error!("unsupported Vulkan loader version: {err}");
 
-            let vk_instance = {
-                let vk_instance = xr_instance
+                InstanceCreateError::VulkanUnsupported
+            })?;
+
+            // OpenXR represents Vulkan's dispatchable instance handle as an opaque pointer.
+            let get_instance_proc_addr = transmute::<
+                vk::PFN_vkGetInstanceProcAddr,
+                xr::sys::platform::VkGetInstanceProcAddr,
+            >(entry.static_fn().get_instance_proc_addr);
+
+            let runtime_versions = min_api_version_supported..=max_api_version_supported;
+            let mut version_cap = loader_version.min(Instance::DEFAULT_API_VERSION);
+            let (vk_instance, physical_device) = loop {
+                let api_version = [ApiVersion::Vulkan14, ApiVersion::Vulkan13, ApiVersion::Vulkan12]
+                    .into_iter()
+                    .find(|&version| {
+                        version <= version_cap
+                            && runtime_versions.contains(&xr::Version::new(
+                                version.major() as _,
+                                version.minor() as _,
+                                0,
+                            ))
+                    })
+                    .ok_or_else(|| {
+                        error!(
+                            "OpenXR Vulkan range {min_api_version_supported}–{max_api_version_supported} is incompatible with the Vulkan 1.{} cap",
+                            version_cap.minor(),
+                        );
+
+                        InstanceCreateError::VulkanUnsupported
+                    })?;
+                let app_info = vk::ApplicationInfo::default().api_version(api_version.into());
+                let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+                let xr_vk_instance = xr_instance
                     .create_vulkan_instance(
                         system,
                         get_instance_proc_addr,
-                        &create_info as *const _ as *const _,
+                        ptr::from_ref(&create_info).cast(),
                     )
                     .map_err(|err| {
                         error!("OpenXR unable to create Vulkan instance: {err}");
@@ -156,24 +166,47 @@ impl XrInstance {
 
                         InstanceCreateError::VulkanUnsupported
                     })?;
-                let vk_instance = vk::Instance::from_raw(vk_instance as _);
-
-                Instance::try_from_entry(entry, vk_instance).map_err(|err| {
+                // OpenXR created this handle for the application without custom allocation
+                // callbacks. Give vk-graph ownership before any further fallible work.
+                let vk_instance = Instance::try_from_owned_handle(
+                    entry.clone(),
+                    vk::Instance::from_raw(xr_vk_instance as _),
+                    api_version,
+                )
+                .map_err(|err| {
                     error!("Vulkan instance load: {err}");
 
                     InstanceCreateError::VulkanUnsupported
-                })?
-            };
-
-            let physical_device = vk::PhysicalDevice::from_raw(
-                xr_instance
-                    .vulkan_graphics_device(system, vk_instance.handle().as_raw() as _)
+                })?;
+                let physical_device = xr_instance
+                    .vulkan_graphics_device(system, xr_vk_instance)
+                    .map(|handle| vk::PhysicalDevice::from_raw(handle as _))
                     .map_err(|err| {
-                        error!("OpenXR unable to create Vulkan graphics device: {err}");
+                        error!("OpenXR unable to select Vulkan graphics device: {err}");
 
                         InstanceCreateError::OpenXRUnsupported
-                    })? as _,
-            );
+                    })?;
+                if physical_device.is_null() {
+                    error!("OpenXR returned a null physical device");
+
+                    return Err(InstanceCreateError::VulkanUnsupported);
+                }
+                let properties = vk_instance.get_physical_device_properties(physical_device);
+                let device_version =
+                    ApiVersion::try_from(properties.api_version).map_err(|err| {
+                        error!("unsupported OpenXR physical device Vulkan version: {err}");
+
+                        InstanceCreateError::VulkanUnsupported
+                    })?;
+                if device_version >= api_version {
+                    break (vk_instance, physical_device);
+                }
+
+                // OpenXR can only select the GPU after instance creation. Recreate the instance
+                // for the selected GPU's version before asking the runtime to create the device.
+                version_cap = device_version;
+            };
+
             let physical_device = PhysicalDevice::try_from_ash(&vk_instance, physical_device)
                 .map_err(|err| {
                     error!("Vulkan physical device: {err}");
@@ -188,7 +221,7 @@ impl XrInstance {
                             system,
                             get_instance_proc_addr,
                             physical_device.handle.as_raw() as _,
-                            &create_info as *const _ as *const _,
+                            ptr::from_ref(&create_info).cast(),
                         )
                         .map_err(|err| {
                             error!("OpenXR unable to create Vulkan device: {err}");
@@ -205,11 +238,13 @@ impl XrInstance {
 
                     InstanceCreateError::VulkanUnsupported
                 })?;
-            let device = Device::try_from_ash(ash_device, physical_device).map_err(|err| {
-                error!("Vulkan device: {err}");
+            let device =
+                Device::try_from_ash(ash_device.clone(), physical_device).map_err(|err| {
+                    ash_device.destroy_device(None);
 
-                InstanceCreateError::VulkanUnsupported
-            })?;
+                    error!("Vulkan device: {err}");
+                    InstanceCreateError::VulkanUnsupported
+                })?;
             let event_buf = xr::EventDataBuffer::new();
 
             Ok(Self {
@@ -232,7 +267,7 @@ impl XrInstance {
         xr::FrameStream<xr::Vulkan>,
     )> {
         unsafe {
-            this.instance.create_session::<xr::Vulkan>(
+            this.instance.create_session_with_guard::<xr::Vulkan>(
                 this.system,
                 &xr::vulkan::SessionCreateInfo {
                     instance: this.device.physical.instance.handle().as_raw() as _,
@@ -241,6 +276,8 @@ impl XrInstance {
                     queue_family_index,
                     queue_index,
                 },
+                // The session and frame handles can outlive XrInstance.
+                Box::new(this.device.clone()),
             )
         }
     }

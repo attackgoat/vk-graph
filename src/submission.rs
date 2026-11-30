@@ -61,7 +61,7 @@ use {
             ResourceSetMap,
         },
     },
-    ash::vk::{self, QueueFamilyProperties},
+    ash::vk::{self, QueueFamilyProperties, TaggedStructure as _},
     fixedbitset::FixedBitSet,
     log::{
         Level::{Debug, Trace},
@@ -3057,7 +3057,7 @@ impl Submission {
                         .framebuffer(framebuffer)
                         .render_area(render_area)
                         .clear_values(clear_values)
-                        .push_next(
+                        .push(
                             &mut vk::RenderPassAttachmentBeginInfoKHR::default()
                                 .attachments(image_views),
                         ),
@@ -9647,7 +9647,7 @@ mod test {
     };
 
     use {
-        ash::vk::Handle,
+        ash::vk::{Handle, TaggedStructure as _},
         std::{
             sync::{Arc, Mutex, OnceLock},
             time::{Duration, Instant},
@@ -16704,7 +16704,7 @@ mod test {
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let semaphore = unsafe {
             device.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
+                &vk::SemaphoreCreateInfo::default().push(&mut timeline),
                 None,
             )
         }

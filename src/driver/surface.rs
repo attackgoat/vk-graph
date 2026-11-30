@@ -1,15 +1,12 @@
 //! Native platform window surface types.
 
 use {
-    super::{
-        DriverError,
-        device::Device,
-        instance::Instance,
-        swapchain::FIFO_LATEST_READY,
-        wsi::{self, raw},
+    super::{DriverError, device::Device, instance::Instance},
+    ash::{
+        khr,
+        vk::{self, TaggedStructure as _},
     },
-    ash::{khr, vk},
-    ash_window::create_surface,
+    ash_window::SurfaceFactory,
     log::warn,
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
     std::{
@@ -40,15 +37,15 @@ pub struct PresentationCapabilities {
 pub(crate) struct SurfacePresentation {
     pub id2: bool,
     pub wait2: bool,
-    pub timing_stages: raw::PresentStageFlagsEXT,
+    pub timing_stages: vk::PresentStageFlagsEXT,
     pub latency_modes: Vec<vk::PresentModeKHR>,
 }
 
 impl SurfacePresentation {
     pub fn supports_timing(&self) -> bool {
         self.timing_stages.intersects(
-            raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE
-                | raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT,
+            vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE
+                | vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT,
         )
     }
 }
@@ -111,15 +108,12 @@ impl Surface {
             DriverError::Unsupported
         })?;
 
-        let handle = unsafe {
-            create_surface(
-                Instance::entry(&device.physical.instance),
-                &device.physical.instance,
-                display_handle.as_raw(),
-                window_handle.as_raw(),
-                None,
-            )
-        }
+        let handle = SurfaceFactory::new(
+            Instance::entry(&device.physical.instance),
+            &device.physical.instance,
+            display_handle.as_raw(),
+        )
+        .and_then(|factory| unsafe { factory.create_surface(window_handle.as_raw(), None) })
         .map_err(|err| {
             warn!("unable to create surface: {err}");
 
@@ -238,7 +232,7 @@ impl Surface {
         };
 
         if !physical.vk_khr_present_mode_fifo_latest_ready {
-            modes.retain(|&mode| mode != FIFO_LATEST_READY);
+            modes.retain(|&mode| mode != vk::PresentModeKHR::FIFO_LATEST_READY);
         }
 
         Ok(modes)
@@ -280,31 +274,31 @@ impl Surface {
             return Ok(SurfacePresentation::default());
         }
 
-        let loader = khr::get_surface_capabilities2::Instance::new(
+        let loader = khr::get_surface_capabilities2::Instance::load(
             Instance::entry(&physical.instance),
             &physical.instance,
         );
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.handle);
-        let mut id2 = raw::SurfaceCapabilitiesPresentId2KHR::default();
-        let mut wait2 = raw::SurfaceCapabilitiesPresentWait2KHR::default();
-        let mut timing = raw::PresentTimingSurfaceCapabilitiesEXT::default();
+        let mut id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
+        let mut wait2 = vk::SurfaceCapabilitiesPresentWait2KHR::default();
+        let mut timing = vk::PresentTimingSurfaceCapabilitiesEXT::default();
         let mut latency = vk::LatencySurfaceCapabilitiesNV::default();
         let mut capabilities = vk::SurfaceCapabilities2KHR::default();
 
         if physical.vk_khr_present_id2 {
-            wsi::push_next!(capabilities, id2);
+            capabilities = capabilities.push(&mut id2);
         }
 
         if query_wait2 {
-            wsi::push_next!(capabilities, wait2);
+            capabilities = capabilities.push(&mut wait2);
         }
 
         if query_timing {
-            wsi::push_next!(capabilities, timing);
+            capabilities = capabilities.push(&mut timing);
         }
 
         if query_latency {
-            capabilities = capabilities.push_next(&mut latency);
+            capabilities = capabilities.push(&mut latency);
         }
 
         unsafe {
@@ -323,7 +317,7 @@ impl Surface {
         {
             timing.present_stage_queries
         } else {
-            raw::PresentStageFlagsEXT::empty()
+            vk::PresentStageFlagsEXT::empty()
         };
         let mut latency_modes = vec![vk::PresentModeKHR::FIFO; latency.present_mode_count as usize];
         if !latency_modes.is_empty() {
@@ -332,7 +326,7 @@ impl Surface {
                 p_present_modes: latency_modes.as_mut_ptr(),
                 ..Default::default()
             };
-            let mut capabilities = vk::SurfaceCapabilities2KHR::default().push_next(&mut latency);
+            let mut capabilities = vk::SurfaceCapabilities2KHR::default().push(&mut latency);
             unsafe {
                 loader.get_physical_device_surface_capabilities2(
                     physical.handle,
@@ -342,7 +336,7 @@ impl Surface {
             }
             latency_modes.truncate(latency.present_mode_count as usize);
             if !physical.vk_khr_present_mode_fifo_latest_ready {
-                latency_modes.retain(|&mode| mode != FIFO_LATEST_READY);
+                latency_modes.retain(|&mode| mode != vk::PresentModeKHR::FIFO_LATEST_READY);
             }
         }
 

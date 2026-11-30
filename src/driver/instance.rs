@@ -4,11 +4,11 @@ use {
     super::{DriverError, physical_device::PhysicalDevice},
     ash::{
         ext, khr,
-        vk::{self, Handle},
+        vk::{self, Handle, TaggedStructure as _},
     },
     derive_builder::Builder,
     log::{debug, error, trace, warn},
-    raw_window_handle::{HasDisplayHandle, RawDisplayHandle},
+    raw_window_handle::HasDisplayHandle,
     std::{
         collections::HashSet,
         error::Error,
@@ -50,10 +50,13 @@ pub enum ApiVersion {
     Vulkan12,
 
     /// Version `1.3`.
+    Vulkan13,
+
+    /// Version `1.4`.
     ///
     /// This is the default value.
     #[default]
-    Vulkan13,
+    Vulkan14,
 }
 
 impl ApiVersion {
@@ -74,6 +77,7 @@ impl ApiVersion {
         match self {
             Self::Vulkan12 => 2,
             Self::Vulkan13 => 3,
+            Self::Vulkan14 => 4,
         }
     }
 
@@ -123,8 +127,34 @@ impl TryFrom<u32> for ApiVersion {
 
         Ok(match minor {
             2 => ApiVersion::Vulkan12,
-            _ => ApiVersion::Vulkan13,
+            3 => ApiVersion::Vulkan13,
+            _ => ApiVersion::Vulkan14,
         })
+    }
+}
+
+/// Effective runtime information for a live [`Instance`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EffectiveInstanceInfo {
+    /// The API version used to create the instance.
+    pub api_version: ApiVersion,
+
+    /// Whether vk-graph enabled Vulkan validation layers.
+    pub debug: bool,
+
+    /// Additional extensions supplied by the caller when vk-graph created the instance.
+    pub extension_names: &'static [&'static CStr],
+}
+
+impl EffectiveInstanceInfo {
+    /// Converts the effective information into an `InstanceInfoBuilder`.
+    pub fn into_builder(self) -> InstanceInfoBuilder {
+        self.into_requested_info().into_builder()
+    }
+
+    /// Converts the effective information into a request for the same API version and settings.
+    pub fn into_requested_info(self) -> InstanceInfo {
+        InstanceInfo::from(self)
     }
 }
 
@@ -138,11 +168,11 @@ impl TryFrom<u32> for ApiVersion {
 #[read_only::embed]
 #[allow(private_interfaces)]
 pub struct Instance {
-    /// Information used to create this resource.
+    /// Effective information for this instance.
     ///
     /// _Note:_ This field is read-only.
     #[readonly]
-    pub info: InstanceInfo,
+    pub info: EffectiveInstanceInfo,
 
     #[readonly]
     pub(self) inner: Arc<InstanceInner>,
@@ -158,8 +188,29 @@ pub struct Instance {
 }
 
 impl Instance {
-    /// Default Vulkan API version requested when creating an instance.
-    pub const DEFAULT_API_VERSION: ApiVersion = ApiVersion::Vulkan13;
+    /// Preferred Vulkan API version when creating an instance without an explicit request.
+    pub const DEFAULT_API_VERSION: ApiVersion = ApiVersion::Vulkan14;
+
+    const API_VERSIONS: &'static [ApiVersion] = &[
+        ApiVersion::Vulkan12,
+        ApiVersion::Vulkan13,
+        ApiVersion::Vulkan14,
+    ];
+
+    const DEFAULT_MINIMUM_DEVICE_API_VERSION: ApiVersion = if cfg!(target_os = "macos") {
+        ApiVersion::Vulkan12
+    } else {
+        ApiVersion::Vulkan13
+    };
+
+    /// Returns the instance API versions common to vk-graph and the current Vulkan loader,
+    /// in ascending order.
+    ///
+    /// Individual physical devices may support fewer versions. Explicit requests also require
+    /// the selected device to support that version.
+    pub fn available_api_versions() -> Result<&'static [ApiVersion], DriverError> {
+        Self::query_api_versions(&Self::load_entry()?)
+    }
 
     /// Creates a new Vulkan instance.
     ///
@@ -189,26 +240,17 @@ impl Instance {
             set_var("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1");
         }
 
-        // Link the Vulkan loader dynamically (default feature)
-        #[cfg(feature = "loaded")]
-        let entry = unsafe {
-            ash::Entry::load().map_err(|err| {
-                error!("unable to load Vulkan driver: {err}");
+        let entry = Self::load_entry()?;
+        let available = Self::query_api_versions(&entry)?;
+        let (api_version, minimum_device_api_version) =
+            info.resolve_api_versions(available).ok_or_else(|| {
+                error!(
+                    "Vulkan v1.{} required; available loader versions: {available:?}",
+                    info.minimum_device_api_version().minor(),
+                );
 
                 DriverError::Unsupported
-            })?
-        };
-
-        // Link the Vulkan loader statically if explicitly requested
-        #[cfg(not(feature = "loaded"))]
-        let entry = {
-            #[cfg(not(target_os = "macos"))]
-            let entry = ash::Entry::linked();
-
-            // On macOS, by default link molten-vk statically using ash-molten
-            #[cfg(target_os = "macos")]
-            let entry = ash_molten::load();
-        };
+            })?;
 
         let mut extension_names = info
             .extension_names
@@ -272,8 +314,7 @@ impl Instance {
             .map(CStr::as_ptr)
             .collect::<Box<_>>();
 
-        let app_desc =
-            vk::ApplicationInfo::default().api_version(info.api_version.to_vk_api_version());
+        let app_desc = vk::ApplicationInfo::default().api_version(api_version.to_vk_api_version());
         let instance_desc = vk::InstanceCreateInfo::default()
             .application_info(&app_desc)
             .enabled_layer_names(&layer_name_ptrs)
@@ -314,7 +355,7 @@ impl Instance {
 
         #[cfg(any(not(target_os = "macos"), feature = "loaded"))]
         let instance_desc = if info.debug {
-            instance_desc.push_next(&mut debug_create_info)
+            instance_desc.push(&mut debug_create_info)
         } else {
             instance_desc
         };
@@ -329,23 +370,20 @@ impl Instance {
             vk::LayerSettingsCreateInfoEXT::default().settings(&layer_settings);
         #[cfg(test)]
         let instance_desc = if info.debug {
-            instance_desc.push_next(&mut layer_settings_info)
+            instance_desc.push(&mut layer_settings_info)
         } else {
             instance_desc
         };
 
         let instance = unsafe {
-            entry.create_instance(&instance_desc, None).map_err(|_| {
+            entry.create_instance(&instance_desc, None).map_err(|err| {
                 if info.debug {
                     warn!("debug may only be enabled with a valid Vulkan SDK installation");
                 }
 
                 error!(
-                    "Vulkan driver does not support API v{}",
-                    match info.api_version {
-                        ApiVersion::Vulkan12 => "1.2",
-                        ApiVersion::Vulkan13 => "1.3",
-                    }
+                    "unable to create a Vulkan v1.{} instance: {err}",
+                    api_version.minor(),
                 );
 
                 for layer_name in &layer_names {
@@ -368,7 +406,8 @@ impl Instance {
             debug_utils: None,
             entry,
             instance,
-            instance_created: true,
+            owns_instance: true,
+            minimum_device_api_version,
             validation_report,
         };
 
@@ -376,14 +415,14 @@ impl Instance {
 
         #[cfg(any(not(target_os = "macos"), feature = "loaded"))]
         if info.debug {
-            let debug_utils = ext::debug_utils::Instance::new(&inner.entry, &inner.instance);
+            let debug_utils = ext::debug_utils::Instance::load(&inner.entry, &inner.instance);
             let debug_messenger =
                 unsafe { debug_utils.create_debug_utils_messenger(&debug_create_info, None) }
                     .map_err(|err| {
                         unsafe {
                             inner.instance.destroy_instance(None);
                         }
-                        inner.instance_created = false;
+                        inner.owns_instance = false;
 
                         error!("unable to create debug utils messenger: {err}");
 
@@ -395,12 +434,58 @@ impl Instance {
 
         Ok(Self {
             read_only: ReadOnlyInstance {
-                info,
+                info: EffectiveInstanceInfo {
+                    api_version,
+                    debug: info.debug,
+                    extension_names: info.extension_names,
+                },
                 inner: Arc::new(inner),
                 khr_get_surface_capabilities2,
                 khr_surface,
             },
         })
+    }
+
+    fn load_entry() -> Result<ash::Entry, DriverError> {
+        // Link the Vulkan loader dynamically (default feature).
+        #[cfg(feature = "loaded")]
+        let entry = unsafe {
+            ash::Entry::load().map_err(|err| {
+                error!("unable to load Vulkan driver: {err}");
+
+                DriverError::Unsupported
+            })?
+        };
+
+        // Link the Vulkan loader statically if explicitly requested.
+        #[cfg(all(not(feature = "loaded"), not(target_os = "macos")))]
+        let entry = ash::Entry::linked();
+
+        // Link MoltenVK directly on macOS when dynamic loading is disabled.
+        #[cfg(all(not(feature = "loaded"), target_os = "macos"))]
+        let entry = ash_molten::load();
+
+        Ok(entry)
+    }
+
+    fn query_api_versions(entry: &ash::Entry) -> Result<&'static [ApiVersion], DriverError> {
+        let loader_version = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(|err| match err {
+                vk::Result::ERROR_OUT_OF_HOST_MEMORY => DriverError::OutOfMemory,
+                vk::Result::ERROR_VALIDATION_FAILED_EXT => DriverError::InvalidData,
+                err => {
+                    error!("unable to enumerate instance version: {err}");
+
+                    DriverError::Unsupported
+                }
+            })?
+            .unwrap_or(vk::API_VERSION_1_0);
+        let Ok(loader_version) = ApiVersion::try_from(loader_version) else {
+            return Ok(&[]);
+        };
+        let count = Self::API_VERSIONS.partition_point(|&version| version <= loader_version);
+
+        Ok(&Self::API_VERSIONS[..count])
     }
 
     /// Creates a new Vulkan instance with the platform surface extensions required by the provided
@@ -417,14 +502,19 @@ impl Instance {
 
             DriverError::Unsupported
         })?;
-        let display_extension_names = Self::display_extension_names(display_handle.as_raw())
-            .map_err(|err| {
-                warn!("unable to enumerate display extensions: {err}");
+        let display_extension_names =
+            ash_window::enumerate_required_extensions(display_handle.as_raw())
+                .map_err(|err| {
+                    warn!("unable to enumerate display extensions: {err}");
 
-                DriverError::Unsupported
-            })?;
+                    DriverError::Unsupported
+                })?
+                .iter()
+                // Ash returns pointers to static, NUL-terminated extension names.
+                .map(|&name| unsafe { CStr::from_ptr(name) })
+                .collect::<Vec<_>>();
 
-        Self::create_with_extension_names(info.into(), display_extension_names)
+        Self::create_with_extension_names(info.into(), &display_extension_names)
     }
 
     /// Loads an existing Vulkan instance that may have been created by other means.
@@ -432,37 +522,55 @@ impl Instance {
     /// This is useful when you want to use a Vulkan instance created by some other library, such
     /// as OpenXR.
     ///
+    /// Pass the API version requested at instance creation. This wrapper borrows the Vulkan
+    /// instance handle, which must remain valid until all clones and dependent devices are dropped.
+    /// Devices may use an older API version down to the platform default minimum or the requested
+    /// version, whichever is lower.
+    ///
+    /// To transfer ownership instead, use [`Self::try_from_owned_handle`].
+    ///
     /// See [`VkInstance`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkInstance.html).
     #[profiling::function]
-    pub fn try_from_entry(entry: ash::Entry, instance: vk::Instance) -> Result<Self, DriverError> {
+    pub fn try_from_entry(
+        entry: ash::Entry,
+        instance: vk::Instance,
+        api_version: ApiVersion,
+    ) -> Result<Self, DriverError> {
+        Self::try_from_entry_with_ownership(entry, instance, api_version, false)
+    }
+
+    /// Takes ownership of an externally created Vulkan instance.
+    ///
+    /// On normal teardown, the handle is destroyed when the last [`Instance`] is dropped.
+    /// Dependent devices retain a clone of the instance.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `instance` must be a live handle from `entry`, created without custom allocation
+    /// callbacks and with the requested `api_version`. After calling this function, the caller
+    /// must not destroy the handle. Any Vulkan children managed separately must be destroyed
+    /// before the last wrapper is dropped.
+    #[profiling::function]
+    pub unsafe fn try_from_owned_handle(
+        entry: ash::Entry,
+        instance: vk::Instance,
+        api_version: ApiVersion,
+    ) -> Result<Self, DriverError> {
+        Self::try_from_entry_with_ownership(entry, instance, api_version, true)
+    }
+
+    fn try_from_entry_with_ownership(
+        entry: ash::Entry,
+        instance: vk::Instance,
+        api_version: ApiVersion,
+        owns_instance: bool,
+    ) -> Result<Self, DriverError> {
         if instance == vk::Instance::null() {
             warn!("invalid VkInstance handle: null");
 
             return Err(DriverError::InvalidData);
         }
 
-        let api_version = unsafe { entry.try_enumerate_instance_version() }
-            .map_err(|err| match err {
-                vk::Result::ERROR_OUT_OF_HOST_MEMORY => DriverError::OutOfMemory,
-                vk::Result::ERROR_VALIDATION_FAILED_EXT => DriverError::InvalidData,
-                err => {
-                    error!("unable to enumerate instance version: {err}");
-
-                    DriverError::Unsupported
-                }
-            })?
-            .unwrap_or_else(|| {
-                /*
-                The implementation *should* provide a version. If it does not, use the default.
-                */
-                Self::DEFAULT_API_VERSION.to_vk_api_version()
-            })
-            .try_into()
-            .map_err(|err| {
-                warn!("unsupported instance: {err}");
-
-                DriverError::Unsupported
-            })?;
         let khr_surface = Self::has_vk_khr_surface(&entry, instance);
         let khr_get_surface_capabilities2 = khr_surface
             && unsafe {
@@ -477,15 +585,18 @@ impl Instance {
 
         Ok(Self {
             read_only: ReadOnlyInstance {
-                info: InstanceInfo {
+                info: EffectiveInstanceInfo {
                     api_version,
-                    ..Default::default()
+                    debug: false,
+                    extension_names: &[],
                 },
                 inner: Arc::new(InstanceInner {
                     debug_utils: None,
                     entry,
                     instance,
-                    instance_created: false,
+                    owns_instance,
+                    minimum_device_api_version: api_version
+                        .min(Self::DEFAULT_MINIMUM_DEVICE_API_VERSION),
                     validation_report: None,
                     #[cfg(test)]
                     disposal: DisposalTracker::default(),
@@ -631,32 +742,13 @@ impl Instance {
         return &[];
     }
 
-    // Copied from ash_window::enumerate_required_extensions to change the signature
-    fn display_extension_names(
-        display_handle: RawDisplayHandle,
-    ) -> Result<&'static [&'static CStr], DriverError> {
-        let extensions = match display_handle {
-            RawDisplayHandle::Windows(_) => &[khr::surface::NAME, khr::win32_surface::NAME],
-            RawDisplayHandle::Wayland(_) => &[khr::surface::NAME, khr::wayland_surface::NAME],
-            RawDisplayHandle::Xlib(_) => &[khr::surface::NAME, khr::xlib_surface::NAME],
-            RawDisplayHandle::Xcb(_) => &[khr::surface::NAME, khr::xcb_surface::NAME],
-            RawDisplayHandle::Android(_) => &[khr::surface::NAME, khr::android_surface::NAME],
-            RawDisplayHandle::AppKit(_) | RawDisplayHandle::UiKit(_) => {
-                &[khr::surface::NAME, ext::metal_surface::NAME]
-            }
-            _ => {
-                warn!("unsupported display handle type: {display_handle:?}");
-
-                return Err(DriverError::Unsupported);
-            }
-        };
-
-        Ok(extensions)
-    }
-
     /// The ash entry point used to load Vulkan instance functions.
     pub fn entry(this: &Self) -> &ash::Entry {
         &this.inner.entry
+    }
+
+    pub(super) fn minimum_device_api_version(this: &Self) -> ApiVersion {
+        this.inner.minimum_device_api_version
     }
 
     /*
@@ -715,21 +807,6 @@ impl Instance {
                         .ok()?
                 };
 
-                let api_version = ApiVersion::try_parse_vk_api_version(
-                    physical_device.properties_v1_0.api_version,
-                )
-                .inspect_err(|err| {
-                    warn!(
-                        "unsupported physical device #{idx} {}: {err}",
-                        physical_device.properties_v1_0.device_name
-                    );
-                })
-                .ok()?;
-
-                if api_version < this.info.api_version {
-                    return None;
-                }
-
                 if this.info.debug && !physical_device.vk_ext_private_data {
                     warn!(
                         "unsupported physical device #{idx} {}: missing VK_EXT_private_data",
@@ -757,12 +834,12 @@ impl Instance {
 
     /// Observes completed instance destruction without retaining the instance.
     ///
-    /// Imported instances return `None` because their destruction is managed externally.
+    /// Borrowed instances return `None` because their destruction is managed externally.
     /// Available independently of validation layers and the `checked` feature.
     #[cfg(test)]
     pub(crate) fn disposal_report(this: &Self) -> Option<DisposalReport> {
         this.inner
-            .instance_created
+            .owns_instance
             .then(|| this.inner.disposal.report())
     }
 
@@ -795,7 +872,7 @@ impl Debug for Instance {
     }
 }
 
-/// Information used to create an [`Instance`] instance.
+/// Requested settings for a Vulkan [`Instance`].
 #[derive(Builder, Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[builder(
     build_fn(private, name = "fallible_build"),
@@ -803,11 +880,11 @@ impl Debug for Instance {
     pattern = "owned"
 )]
 pub struct InstanceInfo {
-    /// The Vulkan API version to target.
+    /// The Vulkan API version to require at instance creation and device selection.
     ///
-    /// Defaults to [`Instance::DEFAULT_API_VERSION`].
-    #[builder(default = "Instance::DEFAULT_API_VERSION")]
-    pub api_version: ApiVersion,
+    /// Defaults to `None`, which lets vk-graph choose. See [`Instance::available_api_versions`].
+    #[builder(default, setter(strip_option))]
+    pub api_version: Option<ApiVersion>,
 
     /// Enables Vulkan validation layers.
     ///
@@ -850,11 +927,37 @@ impl InstanceInfo {
             extension_names: Some(self.extension_names),
         }
     }
+
+    fn minimum_device_api_version(self) -> ApiVersion {
+        self.api_version
+            .unwrap_or(Instance::DEFAULT_MINIMUM_DEVICE_API_VERSION)
+    }
+
+    fn resolve_api_versions(self, available: &[ApiVersion]) -> Option<(ApiVersion, ApiVersion)> {
+        let minimum_device_api_version = self.minimum_device_api_version();
+        let api_version = match self.api_version {
+            Some(version) => version,
+            None => Instance::DEFAULT_API_VERSION.min(*available.last()?),
+        };
+
+        (api_version >= minimum_device_api_version && available.contains(&api_version))
+            .then_some((api_version, minimum_device_api_version))
+    }
 }
 
 impl From<InstanceInfoBuilder> for InstanceInfo {
     fn from(info: InstanceInfoBuilder) -> Self {
         info.build()
+    }
+}
+
+impl From<EffectiveInstanceInfo> for InstanceInfo {
+    fn from(info: EffectiveInstanceInfo) -> Self {
+        Self {
+            api_version: Some(info.api_version),
+            debug: info.debug,
+            extension_names: info.extension_names,
+        }
     }
 }
 
@@ -872,7 +975,8 @@ struct InstanceInner {
     debug_utils: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     entry: ash::Entry,
     instance: ash::Instance,
-    instance_created: bool,
+    owns_instance: bool,
+    minimum_device_api_version: ApiVersion,
     validation_report: Option<ValidationReport>,
 }
 
@@ -896,10 +1000,10 @@ impl Drop for InstanceInner {
                 );
             }
 
-            if self.instance_created {
+            if self.owns_instance {
                 trace!("destroy instance {}", self.instance.handle().as_raw());
                 self.instance.destroy_instance(None);
-                self.instance_created = false;
+                self.owns_instance = false;
                 #[cfg(test)]
                 self.disposal.complete();
             }
@@ -1284,7 +1388,7 @@ mod test {
 
             unsafe extern "system" fn destroy_instance(
                 instance: vk::Instance,
-                _allocator: *const vk::AllocationCallbacks<'_>,
+                _allocator: *const vk::AllocationCallbacks,
             ) {
                 unsafe { &*(instance.as_raw() as *const MockInstance) }.destroyed("instance");
             }
@@ -1292,7 +1396,7 @@ mod test {
             unsafe extern "system" fn destroy_messenger(
                 instance: vk::Instance,
                 _messenger: vk::DebugUtilsMessengerEXT,
-                _allocator: *const vk::AllocationCallbacks<'_>,
+                _allocator: *const vk::AllocationCallbacks,
             ) {
                 unsafe { &*(instance.as_raw() as *const MockInstance) }.destroyed("messenger");
             }
@@ -1325,33 +1429,35 @@ mod test {
                 }
             }
 
+            fn handle(&self) -> vk::Instance {
+                vk::Instance::from_raw(std::ptr::from_ref(self) as u64)
+            }
+
             fn instance(&self, report: Option<ValidationReport>) -> Instance {
                 let entry = Self::entry();
-                let instance = unsafe {
-                    ash::Instance::load(
-                        entry.static_fn(),
-                        vk::Instance::from_raw(self as *const MockInstance as u64),
-                    )
-                };
+                let instance = unsafe { ash::Instance::load(entry.static_fn(), self.handle()) };
                 let debug = report.is_some();
                 let debug_utils = debug.then(|| {
                     (
-                        ext::debug_utils::Instance::new(&entry, &instance),
+                        ext::debug_utils::Instance::load(&entry, &instance),
                         vk::DebugUtilsMessengerEXT::from_raw(1),
                     )
                 });
                 Instance {
                     read_only: ReadOnlyInstance {
-                        info: InstanceInfo {
+                        info: EffectiveInstanceInfo {
+                            api_version: Instance::DEFAULT_API_VERSION,
                             debug,
-                            ..Default::default()
+                            extension_names: &[],
                         },
                         inner: Arc::new(InstanceInner {
                             disposal: DisposalTracker::default(),
                             debug_utils,
                             entry,
                             instance,
-                            instance_created: true,
+                            owns_instance: true,
+                            minimum_device_api_version:
+                                Instance::DEFAULT_MINIMUM_DEVICE_API_VERSION,
                             validation_report: report,
                         }),
                         khr_get_surface_capabilities2: false,
@@ -1434,8 +1540,17 @@ mod test {
             let instance = state.instance(None);
             assert!(Instance::validation_report(&instance).is_none());
             let disposal = Instance::disposal_report(&instance).unwrap();
-            let imported =
-                Instance::try_from_entry(MockInstance::entry(), instance.handle()).unwrap();
+            let imported = Instance::try_from_entry(
+                MockInstance::entry(),
+                instance.handle(),
+                ApiVersion::Vulkan12,
+            )
+            .unwrap();
+            assert_eq!(imported.info.api_version, ApiVersion::Vulkan12);
+            assert_eq!(
+                Instance::minimum_device_api_version(&imported),
+                ApiVersion::Vulkan12
+            );
             assert!(Instance::validation_report(&imported).is_none());
             assert!(Instance::disposal_report(&imported).is_none());
             drop(imported);
@@ -1443,6 +1558,29 @@ mod test {
             drop(instance);
             assert_eq!(*state.destructions.lock().unwrap(), [("instance", 0)]);
             assert!(disposal.is_disposed());
+        }
+
+        #[test]
+        fn owned_import_is_destroyed_after_the_last_clone() {
+            let state = MockInstance {
+                report: Weak::new(),
+                destructions: Mutex::new(Vec::new()),
+            };
+            let instance = unsafe {
+                Instance::try_from_owned_handle(
+                    MockInstance::entry(),
+                    state.handle(),
+                    ApiVersion::Vulkan12,
+                )
+            }
+            .unwrap();
+
+            let clone = instance.clone();
+            drop(instance);
+            assert!(state.destructions.lock().unwrap().is_empty());
+
+            drop(clone);
+            assert_eq!(*state.destructions.lock().unwrap(), [("instance", 0)]);
         }
     }
 
@@ -1456,6 +1594,10 @@ mod test {
             ApiVersion::Vulkan13.to_vk_api_version(),
             vk::API_VERSION_1_3
         );
+        assert_eq!(
+            ApiVersion::Vulkan14.to_vk_api_version(),
+            vk::API_VERSION_1_4
+        );
     }
 
     #[test]
@@ -1468,14 +1610,20 @@ mod test {
             ApiVersion::try_parse_vk_api_version(vk::API_VERSION_1_3).unwrap(),
             ApiVersion::Vulkan13
         );
+        assert_eq!(
+            ApiVersion::try_parse_vk_api_version(vk::make_api_version(0, 1, 4, 2)).unwrap(),
+            ApiVersion::Vulkan14
+        );
+        assert_eq!(
+            ApiVersion::try_parse_vk_api_version(vk::make_api_version(0, 1, 5, 0)).unwrap(),
+            ApiVersion::Vulkan14
+        );
     }
 
     #[test]
-    pub fn default_api_version_matches_instance_info_default() {
-        assert_eq!(
-            Instance::DEFAULT_API_VERSION,
-            InstanceInfo::default().api_version
-        );
+    pub fn default_instance_info_leaves_api_version_unspecified() {
+        assert_eq!(InstanceInfo::default().api_version, None);
+        assert_eq!(InstanceInfo::builder().build().api_version, None);
     }
 
     #[test]
@@ -1484,11 +1632,52 @@ mod test {
     }
 
     #[test]
+    fn default_api_version_accepts_older_loaders_and_devices() {
+        let floor = Instance::DEFAULT_MINIMUM_DEVICE_API_VERSION;
+        let info = InstanceInfo::default().into_builder().build();
+
+        assert_eq!(info.resolve_api_versions(&[]), None);
+        assert_eq!(
+            info.resolve_api_versions(Instance::API_VERSIONS),
+            Some((ApiVersion::Vulkan14, floor)),
+        );
+        assert_eq!(
+            info.resolve_api_versions(&Instance::API_VERSIONS[..2]),
+            Some((ApiVersion::Vulkan13, floor)),
+        );
+        assert_eq!(
+            info.resolve_api_versions(&Instance::API_VERSIONS[..1]),
+            cfg!(target_os = "macos").then_some((ApiVersion::Vulkan12, ApiVersion::Vulkan12)),
+        );
+    }
+
+    #[test]
+    fn explicit_api_version_cannot_fall_back() {
+        let info = InstanceInfo::builder()
+            .api_version(ApiVersion::Vulkan14)
+            .build()
+            .into_builder()
+            .build();
+        assert_eq!(info.resolve_api_versions(&Instance::API_VERSIONS[..2]), None);
+        assert_eq!(
+            info.resolve_api_versions(Instance::API_VERSIONS),
+            Some((ApiVersion::Vulkan14, ApiVersion::Vulkan14)),
+        );
+
+        let info = InstanceInfo::builder()
+            .api_version(ApiVersion::Vulkan12)
+            .build();
+        assert_eq!(
+            info.resolve_api_versions(Instance::API_VERSIONS),
+            Some((ApiVersion::Vulkan12, ApiVersion::Vulkan12)),
+        );
+    }
+
+    #[test]
     pub fn invalid_api_versions_are_rejected() {
         assert!(ApiVersion::try_parse_vk_api_version(vk::API_VERSION_1_1).is_err());
         assert!(ApiVersion::try_parse_vk_api_version(vk::make_api_version(0, 2, 0, 0)).is_err());
         assert!(ApiVersion::try_parse_vk_api_version(vk::make_api_version(1, 1, 9, 0)).is_err());
-        assert!(ApiVersion::try_parse_vk_api_version(vk::make_api_version(1, 4, 2, 0)).is_err());
         assert!(ApiVersion::try_parse_vk_api_version(vk::make_api_version(1, 2, 0, 1)).is_err());
         assert!(ApiVersion::try_parse_vk_api_version(vk::make_api_version(1, 3, 0, 1)).is_err());
     }

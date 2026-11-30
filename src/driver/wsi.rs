@@ -1,104 +1,86 @@
-//! Generated WSI bindings newer than those provided by Ash.
-
-pub(crate) use vulkanalia_sys as raw;
+//! Checked dispatch for optional presentation commands.
 
 use {
-    ash::vk::{self, Handle as _},
-    raw::Handle as _,
-    std::mem::transmute,
+    super::instance::Instance,
+    ash::{ext, khr, vk},
+    std::{
+        ffi::{CStr, c_void},
+        ptr,
+    },
 };
 
-// Both bindings use the same Vulkan pNext ABI. Keep the node in scope until the call finishes.
-macro_rules! push_next {
-    ($head:ident, $node:ident) => {{
-        $node.next = $head.p_next;
-        $head.p_next = std::ptr::addr_of_mut!($node).cast();
-    }};
-}
+fn load_optional<T>(
+    mut resolve: impl FnMut(&CStr) -> vk::PFN_vkVoidFunction,
+    load: impl FnOnce(&mut dyn FnMut(&CStr) -> *const c_void) -> T,
+) -> Option<T> {
+    let mut missing = false;
+    let table = load(&mut |name| {
+        let proc = resolve(name);
+        missing |= proc.is_none();
+        proc.map_or(ptr::null(), |proc| proc as *const c_void)
+    });
 
-pub(crate) use push_next;
-
-pub(crate) const TIMING_QUEUE_FULL: vk::Result =
-    vk::Result::from_raw(raw::Result::ERROR_PRESENT_TIMING_QUEUE_FULL_EXT.as_raw());
-
-pub(crate) fn device_handle(device: &ash::Device) -> raw::Device {
-    raw::Device::from_raw(device.handle().as_raw() as usize)
-}
-
-pub(crate) fn swapchain_handle(swapchain: vk::SwapchainKHR) -> raw::SwapchainKHR {
-    raw::SwapchainKHR::from_raw(swapchain.as_raw())
-}
-
-pub(crate) fn result(result: raw::Result) -> vk::Result {
-    vk::Result::from_raw(result.as_raw())
-}
-
-// The Vulkan loader returns an erased function pointer. Each call below names its registry
-// signature, and only loads procedures from an enabled device extension.
-macro_rules! load {
-    ($instance:expr, $device:expr, $name:literal, $function:ty) => {
-        unsafe {
-            $instance
-                .get_device_proc_addr($device.handle(), $name.as_ptr())
-                .map(|function| transmute::<unsafe extern "system" fn(), $function>(function))
-        }
-    };
+    // Ash substitutes panic stubs for missing symbols. Never retain a table containing one.
+    (!missing).then_some(table)
 }
 
 pub(crate) fn load_present_wait2(
     instance: &ash::Instance,
     device: &ash::Device,
-) -> Option<raw::PFN_vkWaitForPresent2KHR> {
-    load!(
-        instance,
-        device,
-        c"vkWaitForPresent2KHR",
-        raw::PFN_vkWaitForPresent2KHR
+) -> Option<vk::PFN_vkWaitForPresent2KHR> {
+    load_optional(
+        |name| unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) },
+        |resolve| khr::present_wait2::DeviceFn::load(resolve),
     )
+    .map(|table| table.wait_for_present2_khr)
 }
 
-#[derive(Debug)]
 pub(crate) struct TimingFunctions {
-    pub calibrate: raw::PFN_vkGetCalibratedTimestampsKHR,
-    pub domains: raw::PFN_vkGetSwapchainTimeDomainPropertiesEXT,
-    pub past: raw::PFN_vkGetPastPresentationTimingEXT,
-    pub refresh: raw::PFN_vkGetSwapchainTimingPropertiesEXT,
-    pub set_queue_size: raw::PFN_vkSetSwapchainPresentTimingQueueSizeEXT,
+    pub calibrate: vk::PFN_vkGetCalibratedTimestampsKHR,
+    pub calibrated_timestamps: khr::calibrated_timestamps::Instance,
+    pub timing: ext::present_timing::DeviceFn,
 }
 
 impl TimingFunctions {
-    pub fn load(instance: &ash::Instance, device: &ash::Device) -> Option<Self> {
+    pub fn load(instance: &Instance, device: &ash::Device) -> Option<Self> {
+        let entry = Instance::entry(instance);
+        unsafe {
+            entry.get_instance_proc_addr(
+                instance.handle(),
+                c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR".as_ptr(),
+            )?;
+        }
+
+        let resolve =
+            |name: &CStr| unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) };
         Some(Self {
-            calibrate: load!(
-                instance,
-                device,
-                c"vkGetCalibratedTimestampsKHR",
-                raw::PFN_vkGetCalibratedTimestampsKHR
-            )?,
-            domains: load!(
-                instance,
-                device,
-                c"vkGetSwapchainTimeDomainPropertiesEXT",
-                raw::PFN_vkGetSwapchainTimeDomainPropertiesEXT
-            )?,
-            past: load!(
-                instance,
-                device,
-                c"vkGetPastPresentationTimingEXT",
-                raw::PFN_vkGetPastPresentationTimingEXT
-            )?,
-            refresh: load!(
-                instance,
-                device,
-                c"vkGetSwapchainTimingPropertiesEXT",
-                raw::PFN_vkGetSwapchainTimingPropertiesEXT
-            )?,
-            set_queue_size: load!(
-                instance,
-                device,
-                c"vkSetSwapchainPresentTimingQueueSizeEXT",
-                raw::PFN_vkSetSwapchainPresentTimingQueueSizeEXT
-            )?,
+            calibrate: load_optional(resolve, |resolve| {
+                khr::calibrated_timestamps::DeviceFn::load(resolve)
+            })?
+            .get_calibrated_timestamps_khr,
+            calibrated_timestamps: khr::calibrated_timestamps::Instance::load(entry, instance),
+            timing: load_optional(resolve, |resolve| {
+                ext::present_timing::DeviceFn::load(resolve)
+            })?,
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn optional_dispatch_requires_every_symbol() {
+        unsafe extern "system" fn resolved() {}
+
+        let load = |missing| {
+            load_optional(
+                |name| (name != missing).then_some(resolved),
+                |resolve| ext::present_timing::DeviceFn::load(resolve),
+            )
+        };
+        assert!(load(c"vkGetPastPresentationTimingEXT").is_none());
+        assert!(load(c"no missing symbols").is_some());
     }
 }

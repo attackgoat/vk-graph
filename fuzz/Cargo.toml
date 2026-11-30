@@ -21,3 +21,7 @@ bench = false
 
 [workspace]
 members = []
+
+[patch.crates-io]
+# This standalone workspace uses the same Ash bindings as vk-graph's allocator.
+ash = { git = "https://github.com/ash-rs/ash.git", rev = "80e5856982af6651d56337f9a10e46308145c2d2" }

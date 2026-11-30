@@ -4,10 +4,12 @@ use {
     super::{
         DriverError,
         instance::{ApiVersion, Instance},
-        wsi::{self, raw},
     },
     crate::driver::device::Device,
-    ash::{ext as ash_ext, khr as ash_khr, nv as ash_nv, vk},
+    ash::{
+        VkResult, ext as ash_ext, khr as ash_khr, nv as ash_nv,
+        vk::{self, TaggedStructure as _},
+    },
     log::{debug, error, warn},
     std::{
         collections::HashSet,
@@ -430,6 +432,11 @@ impl From<vk::PhysicalDeviceDepthStencilResolveProperties<'_>> for DepthStencilR
 #[derive(Clone)]
 #[read_only::cast]
 pub struct PhysicalDevice {
+    /// The effective API version, capped by both the instance and the physical device.
+    ///
+    /// _Note:_ This field is read-only.
+    pub api_version: ApiVersion,
+
     /// Describes the properties of the device which relate to depth/stencil resolve operations.
     ///
     /// _Note:_ This field is read-only.
@@ -452,6 +459,11 @@ pub struct PhysicalDevice {
     ///
     /// _Note:_ This field is read-only.
     pub features_v1_2: Vulkan12Features,
+
+    /// Vulkan 1.4 features, when both the instance and physical device support Vulkan 1.4.
+    ///
+    /// _Note:_ This field is read-only.
+    pub features_v1_4: Option<Vulkan14Features>,
 
     /// The native Vulkan resource handle of this physical device.
     ///
@@ -503,6 +515,8 @@ pub struct PhysicalDevice {
     pub sampler_filter_minmax_properties: SamplerFilterMinmaxProperties,
 
     /// Whether `VK_EXT_index_type_uint8` support is available.
+    ///
+    /// On Vulkan 1.4, device creation enables this feature through core instead.
     ///
     /// _Note:_ This field is read-only.
     pub vk_ext_index_type_uint8: bool,
@@ -566,23 +580,25 @@ impl PhysicalDevice {
     ///
     /// # Safety
     ///
-    /// This comes with all the caveats of using `ash` builder types, which are inherently
-    /// dangerous. Use with extreme caution.
+    /// The callback must use the create info and its borrowed data only during the call. Any
+    /// changes to the create info must preserve a valid Vulkan feature and extension chain.
     ///
     /// See [`VkDeviceCreateInfo`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkDeviceCreateInfo.html).
     #[profiling::function]
-    pub unsafe fn create_ash_device<F>(&self, create_fn: F) -> ash::prelude::VkResult<ash::Device>
+    pub unsafe fn create_ash_device<F>(&self, create_fn: F) -> VkResult<ash::Device>
     where
-        F: FnOnce(vk::DeviceCreateInfo) -> ash::prelude::VkResult<ash::Device>,
+        F: FnOnce(vk::DeviceCreateInfo) -> VkResult<ash::Device>,
     {
         let mut enabled_ext_names = Vec::with_capacity(12);
+        let enable_index_type_uint8_extension =
+            self.vk_ext_index_type_uint8 && self.features_v1_4.is_none();
 
         if self.vk_khr_acceleration_structure.is_some() {
             enabled_ext_names.push(ash_khr::acceleration_structure::NAME.as_ptr());
             enabled_ext_names.push(ash_khr::deferred_host_operations::NAME.as_ptr());
         }
 
-        if self.vk_ext_index_type_uint8 {
+        if enable_index_type_uint8_extension {
             enabled_ext_names.push(ash_ext::index_type_uint8::NAME.as_ptr());
         }
 
@@ -603,25 +619,20 @@ impl PhysicalDevice {
         }
 
         if self.vk_khr_present_id2 {
-            enabled_ext_names.push(raw::KHR_PRESENT_ID2_EXTENSION.name.as_cstr().as_ptr());
+            enabled_ext_names.push(ash_khr::present_id2::NAME.as_ptr());
         }
 
         if self.vk_khr_present_wait2 {
-            enabled_ext_names.push(raw::KHR_PRESENT_WAIT2_EXTENSION.name.as_cstr().as_ptr());
+            enabled_ext_names.push(ash_khr::present_wait2::NAME.as_ptr());
         }
 
         if self.vk_ext_present_timing {
-            enabled_ext_names.push(raw::EXT_PRESENT_TIMING_EXTENSION.name.as_cstr().as_ptr());
+            enabled_ext_names.push(ash_ext::present_timing::NAME.as_ptr());
             enabled_ext_names.push(ash_khr::calibrated_timestamps::NAME.as_ptr());
         }
 
         if self.vk_khr_present_mode_fifo_latest_ready {
-            enabled_ext_names.push(
-                raw::KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION
-                    .name
-                    .as_cstr()
-                    .as_ptr(),
-            );
+            enabled_ext_names.push(ash_khr::present_mode_fifo_latest_ready::NAME.as_ptr());
         }
 
         if self.vk_nv_low_latency2 {
@@ -629,10 +640,10 @@ impl PhysicalDevice {
         }
 
         if self.vk_nv_present_metering {
-            enabled_ext_names.push(raw::NV_PRESENT_METERING_EXTENSION.name.as_cstr().as_ptr());
+            enabled_ext_names.push(ash_nv::present_metering::NAME.as_ptr());
         }
 
-        if self.vk_khr_synchronization2 && self.instance.info.api_version < ApiVersion::Vulkan13 {
+        if self.vk_khr_synchronization2 && self.api_version < ApiVersion::Vulkan13 {
             enabled_ext_names.push(ash_khr::synchronization2::NAME.as_ptr());
         }
 
@@ -696,33 +707,40 @@ impl PhysicalDevice {
         } = self.instance.fp_v1_1();
         let mut features_v1_1 = vk::PhysicalDeviceVulkan11Features::default();
         let mut features_v1_2 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features_v1_4 = self.features_v1_4.map(|features| {
+            vk::PhysicalDeviceVulkan14Features::default()
+                .index_type_uint8(features.index_type_uint8)
+                .push_descriptor(features.push_descriptor)
+                .maintenance5(features.maintenance5)
+                .maintenance6(features.maintenance6)
+        });
         let mut acceleration_structure_features =
             vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut index_type_uint8_features = vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default();
         let mut opacity_micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
         let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
-        let mut present_id2_features = raw::PhysicalDevicePresentId2FeaturesKHR::default();
-        let mut present_metering_features = raw::PhysicalDevicePresentMeteringFeaturesNV::default();
+        let mut present_id2_features = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+        let mut present_metering_features = vk::PhysicalDevicePresentMeteringFeaturesNV::default();
         let mut present_mode_fifo_latest_ready_features =
-            raw::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
-        let mut present_timing_features = raw::PhysicalDevicePresentTimingFeaturesEXT::default();
+            vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
+        let mut present_timing_features = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
         let mut present_wait_features = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
-        let mut present_wait2_features = raw::PhysicalDevicePresentWait2FeaturesKHR::default();
+        let mut present_wait2_features = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut ray_tracing_pipeline_features =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
         let mut synchronization2_features = vk::PhysicalDeviceSynchronization2Features::default();
         let mut private_data_features = vk::PhysicalDevicePrivateDataFeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut features_v1_1)
-            .push_next(&mut features_v1_2);
+            .push(&mut features_v1_1)
+            .push(&mut features_v1_2);
 
         if self.vk_khr_acceleration_structure.is_some() {
-            features = features.push_next(&mut acceleration_structure_features);
+            features = features.push(&mut acceleration_structure_features);
         }
 
-        if self.vk_ext_index_type_uint8 {
-            features = features.push_next(&mut index_type_uint8_features);
+        if enable_index_type_uint8_extension {
+            features = features.push(&mut index_type_uint8_features);
         }
 
         if self
@@ -730,39 +748,39 @@ impl PhysicalDevice {
             .as_ref()
             .is_some_and(|ext| ext.features.micromap)
         {
-            features = features.push_next(&mut opacity_micromap_features);
+            features = features.push(&mut opacity_micromap_features);
         }
 
         if self.vk_khr_present_id.is_some() {
-            features = features.push_next(&mut present_id_features);
+            features = features.push(&mut present_id_features);
         }
 
         if self.vk_khr_present_wait.is_some() {
-            features = features.push_next(&mut present_wait_features);
+            features = features.push(&mut present_wait_features);
         }
 
         if self.vk_khr_present_id2 {
-            wsi::push_next!(features, present_id2_features);
+            features = features.push(&mut present_id2_features);
         }
 
         if self.vk_khr_present_wait2 {
-            wsi::push_next!(features, present_wait2_features);
+            features = features.push(&mut present_wait2_features);
         }
 
         if self.vk_ext_present_timing {
-            wsi::push_next!(features, present_timing_features);
+            features = features.push(&mut present_timing_features);
         }
 
         if self.vk_khr_present_mode_fifo_latest_ready {
-            wsi::push_next!(features, present_mode_fifo_latest_ready_features);
+            features = features.push(&mut present_mode_fifo_latest_ready_features);
         }
 
         if self.vk_nv_present_metering {
-            wsi::push_next!(features, present_metering_features);
+            features = features.push(&mut present_metering_features);
         }
 
         if self.vk_khr_ray_query {
-            features = features.push_next(&mut ray_query_features);
+            features = features.push(&mut ray_query_features);
         }
 
         if self
@@ -770,23 +788,30 @@ impl PhysicalDevice {
             .as_ref()
             .is_some_and(|ext| ext.features.ray_tracing_pipeline)
         {
-            features = features.push_next(&mut ray_tracing_pipeline_features);
+            features = features.push(&mut ray_tracing_pipeline_features);
         }
 
         if self.vk_khr_synchronization2 {
-            features = features.push_next(&mut synchronization2_features);
+            features = features.push(&mut synchronization2_features);
         }
 
         if self.vk_ext_private_data {
-            features = features.push_next(&mut private_data_features);
+            features = features.push(&mut private_data_features);
         }
 
         unsafe { get_physical_device_features2(self.handle, &mut features) };
 
+        // Enable only the core 1.4 features exposed by vk-graph.
+        if let Some(features_v1_4) = &mut features_v1_4 {
+            features = features.push(features_v1_4);
+        }
+
         let device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&enabled_ext_names)
-            .push_next(&mut features);
+            .enabled_extension_names(&enabled_ext_names);
+
+        // The entire feature chain is made of writable local structs and lives through create_fn.
+        let device_create_info = unsafe { device_create_info.extend(&mut features) };
 
         create_fn(device_create_info)
     }
@@ -934,114 +959,170 @@ impl PhysicalDevice {
             && extension_names.contains(vk_extension_name(ash_khr::swapchain::NAME));
         let surface_capabilities2 = vk_khr_swapchain && instance.khr_get_surface_capabilities2;
         let mut vk_khr_present_id2 = surface_capabilities2
-            && extension_names.contains(vk_extension_name(
-                raw::KHR_PRESENT_ID2_EXTENSION.name.as_cstr(),
-            ));
+            && extension_names.contains(vk_extension_name(ash_khr::present_id2::NAME));
         let mut vk_khr_present_wait2 = vk_khr_present_id2
-            && extension_names.contains(vk_extension_name(
-                raw::KHR_PRESENT_WAIT2_EXTENSION.name.as_cstr(),
-            ));
+            && extension_names.contains(vk_extension_name(ash_khr::present_wait2::NAME));
         let mut vk_ext_present_timing = vk_khr_present_id2
-            && extension_names.contains(vk_extension_name(
-                raw::EXT_PRESENT_TIMING_EXTENSION.name.as_cstr(),
-            ))
+            && extension_names.contains(vk_extension_name(ash_ext::present_timing::NAME))
             && extension_names.contains(vk_extension_name(ash_khr::calibrated_timestamps::NAME));
         let mut vk_khr_present_mode_fifo_latest_ready = vk_khr_swapchain
             && extension_names.contains(vk_extension_name(
-                raw::KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION
-                    .name
-                    .as_cstr(),
+                ash_khr::present_mode_fifo_latest_ready::NAME,
             ));
         let mut vk_nv_present_metering = vk_khr_swapchain
-            && extension_names.contains(vk_extension_name(
-                raw::NV_PRESENT_METERING_EXTENSION.name.as_cstr(),
-            ));
-        let mut vk_khr_synchronization2 = extension_names
-            .contains(vk_extension_name(ash_khr::synchronization2::NAME))
-            || instance.info.api_version >= ApiVersion::Vulkan13;
+            && extension_names.contains(vk_extension_name(ash_nv::present_metering::NAME));
         let mut vk_ext_opacity_micromap = extension_names
             .contains(vk_extension_name(ash_ext::opacity_micromap::NAME))
-            && vk_khr_acceleration_structure
-            && vk_khr_synchronization2;
+            && vk_khr_acceleration_structure;
+
+        // Read the device's API version before deciding which core features to query.
+        let mut properties_v1_1 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut properties_v1_2 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut accel_struct_properties =
+            vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut depth_stencil_resolve_properties =
+            vk::PhysicalDeviceDepthStencilResolveProperties::default();
+        let mut opacity_micromap_properties =
+            vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
+        let mut ray_tracing_pipeline_properties =
+            vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+        let mut sampler_filter_minmax_properties =
+            vk::PhysicalDeviceSamplerFilterMinmaxProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push(&mut properties_v1_1)
+            .push(&mut properties_v1_2)
+            .push(&mut depth_stencil_resolve_properties)
+            .push(&mut sampler_filter_minmax_properties);
+
+        if vk_khr_acceleration_structure {
+            properties = properties.push(&mut accel_struct_properties);
+        }
+
+        if vk_khr_ray_tracing_pipeline {
+            properties = properties.push(&mut ray_tracing_pipeline_properties);
+        }
+
+        if vk_ext_opacity_micromap {
+            properties = properties.push(&mut opacity_micromap_properties);
+        }
+
+        unsafe {
+            get_physical_device_properties2(physical_device, &mut properties);
+        }
+
+        let properties_v1_0: Vulkan10Properties = properties.properties.into();
+        let api_version = ApiVersion::try_from(properties_v1_0.api_version)
+            .map_err(|err| {
+                warn!(
+                    "{}: unsupported Vulkan API version {err}",
+                    properties_v1_0.device_name
+                );
+
+                DriverError::Unsupported
+            })?
+            .min(instance.info.api_version);
+        let minimum_api_version = Instance::minimum_device_api_version(instance);
+        if api_version < minimum_api_version {
+            warn!(
+                "{}: Vulkan v1.{} is below the required v1.{}",
+                properties_v1_0.device_name,
+                api_version.minor(),
+                minimum_api_version.minor(),
+            );
+
+            return Err(DriverError::Unsupported);
+        }
+
+        let properties_v1_1 = properties_v1_1.into();
+        let properties_v1_2 = properties_v1_2.into();
+        let depth_stencil_resolve_properties = depth_stencil_resolve_properties.into();
+        let sampler_filter_minmax_properties = sampler_filter_minmax_properties.into();
+
+        let mut vk_khr_synchronization2 = api_version >= ApiVersion::Vulkan13
+            || extension_names.contains(vk_extension_name(ash_khr::synchronization2::NAME));
+        vk_ext_opacity_micromap &= vk_khr_synchronization2;
 
         // Gather advertised features of the physical device
         let mut features_v1_1 = vk::PhysicalDeviceVulkan11Features::default();
         let mut features_v1_2 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features_v1_4 = vk::PhysicalDeviceVulkan14Features::default();
         let mut acceleration_structure_features =
             vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut index_type_u8_features = vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default();
         let mut opacity_micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
         let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
-        let mut present_id2_features = raw::PhysicalDevicePresentId2FeaturesKHR::default();
-        let mut present_metering_features = raw::PhysicalDevicePresentMeteringFeaturesNV::default();
+        let mut present_id2_features = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+        let mut present_metering_features = vk::PhysicalDevicePresentMeteringFeaturesNV::default();
         let mut present_mode_fifo_latest_ready_features =
-            raw::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
-        let mut present_timing_features = raw::PhysicalDevicePresentTimingFeaturesEXT::default();
+            vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
+        let mut present_timing_features = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
         let mut present_wait_features = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
-        let mut present_wait2_features = raw::PhysicalDevicePresentWait2FeaturesKHR::default();
+        let mut present_wait2_features = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut ray_tracing_pipeline_features =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
         let mut synchronization2_features = vk::PhysicalDeviceSynchronization2Features::default();
         let mut private_data_features = vk::PhysicalDevicePrivateDataFeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut features_v1_1)
-            .push_next(&mut features_v1_2);
+            .push(&mut features_v1_1)
+            .push(&mut features_v1_2);
 
         if vk_khr_acceleration_structure {
-            features = features.push_next(&mut acceleration_structure_features);
+            features = features.push(&mut acceleration_structure_features);
         }
 
-        if vk_ext_index_type_uint8 {
-            features = features.push_next(&mut index_type_u8_features);
+        if api_version >= ApiVersion::Vulkan14 {
+            features = features.push(&mut features_v1_4);
+        } else if vk_ext_index_type_uint8 {
+            features = features.push(&mut index_type_u8_features);
         }
 
         if vk_ext_opacity_micromap {
-            features = features.push_next(&mut opacity_micromap_features);
+            features = features.push(&mut opacity_micromap_features);
         }
 
         if vk_ext_private_data {
-            features = features.push_next(&mut private_data_features);
+            features = features.push(&mut private_data_features);
         }
 
         if vk_khr_present_id {
-            features = features.push_next(&mut present_id_features);
+            features = features.push(&mut present_id_features);
         }
 
         if vk_khr_present_wait {
-            features = features.push_next(&mut present_wait_features);
+            features = features.push(&mut present_wait_features);
         }
 
         if vk_khr_present_id2 {
-            wsi::push_next!(features, present_id2_features);
+            features = features.push(&mut present_id2_features);
         }
 
         if vk_khr_present_wait2 {
-            wsi::push_next!(features, present_wait2_features);
+            features = features.push(&mut present_wait2_features);
         }
 
         if vk_ext_present_timing {
-            wsi::push_next!(features, present_timing_features);
+            features = features.push(&mut present_timing_features);
         }
 
         if vk_khr_present_mode_fifo_latest_ready {
-            wsi::push_next!(features, present_mode_fifo_latest_ready_features);
+            features = features.push(&mut present_mode_fifo_latest_ready_features);
         }
 
         if vk_nv_present_metering {
-            wsi::push_next!(features, present_metering_features);
+            features = features.push(&mut present_metering_features);
         }
 
         if vk_khr_ray_query {
-            features = features.push_next(&mut ray_query_features);
+            features = features.push(&mut ray_query_features);
         }
 
         if vk_khr_ray_tracing_pipeline {
-            features = features.push_next(&mut ray_tracing_pipeline_features);
+            features = features.push(&mut ray_tracing_pipeline_features);
         }
 
         if vk_khr_synchronization2 {
-            features = features.push_next(&mut synchronization2_features);
+            features = features.push(&mut synchronization2_features);
         }
 
         unsafe {
@@ -1050,7 +1131,12 @@ impl PhysicalDevice {
         let features_v1_0 = features.features.into();
         let features_v1_1 = features_v1_1.into();
         let features_v1_2: Vulkan12Features = features_v1_2.into();
-        vk_ext_index_type_uint8 &= index_type_u8_features.index_type_uint8 == vk::TRUE;
+        let features_v1_4: Option<Vulkan14Features> =
+            (api_version >= ApiVersion::Vulkan14).then(|| features_v1_4.into());
+        vk_ext_index_type_uint8 &= features_v1_4.map_or_else(
+            || index_type_u8_features.index_type_uint8 == vk::TRUE,
+            |features| features.index_type_uint8,
+        );
         vk_khr_present_id &= vk_khr_swapchain && present_id_features.present_id == vk::TRUE;
         vk_khr_present_wait &= present_wait_features.present_wait == vk::TRUE && vk_khr_present_id;
         vk_khr_present_id2 &= present_id2_features.present_id2 == vk::TRUE;
@@ -1070,41 +1156,6 @@ impl PhysicalDevice {
         vk_khr_synchronization2 &= synchronization2_features.synchronization2 == vk::TRUE;
         vk_ext_opacity_micromap &= vk_khr_synchronization2;
         vk_ext_private_data &= private_data_features.private_data == vk::TRUE;
-
-        // Gather advertised properties of the physical device
-        let mut properties_v1_1 = vk::PhysicalDeviceVulkan11Properties::default();
-        let mut properties_v1_2 = vk::PhysicalDeviceVulkan12Properties::default();
-        let mut accel_struct_properties =
-            vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-        let mut depth_stencil_resolve_properties =
-            vk::PhysicalDeviceDepthStencilResolveProperties::default();
-        let mut opacity_micromap_properties =
-            vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
-        let mut ray_tracing_pipeline_properties =
-            vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
-        let mut sampler_filter_minmax_properties =
-            vk::PhysicalDeviceSamplerFilterMinmaxProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default()
-            .push_next(&mut properties_v1_1)
-            .push_next(&mut properties_v1_2)
-            .push_next(&mut accel_struct_properties)
-            .push_next(&mut depth_stencil_resolve_properties)
-            .push_next(&mut ray_tracing_pipeline_properties)
-            .push_next(&mut sampler_filter_minmax_properties);
-
-        if vk_ext_opacity_micromap {
-            properties = properties.push_next(&mut opacity_micromap_properties);
-        }
-
-        unsafe {
-            get_physical_device_properties2(physical_device, &mut properties);
-        }
-
-        let properties_v1_0: Vulkan10Properties = properties.properties.into();
-        let properties_v1_1 = properties_v1_1.into();
-        let properties_v1_2 = properties_v1_2.into();
-        let depth_stencil_resolve_properties = depth_stencil_resolve_properties.into();
-        let sampler_filter_minmax_properties = sampler_filter_minmax_properties.into();
 
         let vk_ext_opacity_micromap = vk_ext_opacity_micromap.then(|| ext::OpacityMicromap {
             features: opacity_micromap_features.into(),
@@ -1128,10 +1179,12 @@ impl PhysicalDevice {
             });
 
         Ok(Self {
+            api_version,
             depth_stencil_resolve_properties,
             features_v1_0,
             features_v1_1,
             features_v1_2,
+            features_v1_4,
             handle: physical_device,
             instance: instance.clone(),
             memory_properties,
@@ -3392,6 +3445,33 @@ impl From<vk::PhysicalDeviceVulkan12Properties<'_>> for Vulkan12Properties {
                 .max_timeline_semaphore_value_difference,
             framebuffer_integer_color_sample_counts: properties
                 .framebuffer_integer_color_sample_counts,
+        }
+    }
+}
+
+/// Vulkan 1.4 core features queried and enabled by vk-graph.
+#[derive(Clone, Copy, Debug)]
+pub struct Vulkan14Features {
+    /// Whether index buffers can use unsigned 8-bit indices.
+    pub index_type_uint8: bool,
+
+    /// Whether descriptors can be pushed directly into command buffers.
+    pub push_descriptor: bool,
+
+    /// Whether the Vulkan maintenance5 features are supported.
+    pub maintenance5: bool,
+
+    /// Whether the Vulkan maintenance6 features are supported.
+    pub maintenance6: bool,
+}
+
+impl From<vk::PhysicalDeviceVulkan14Features<'_>> for Vulkan14Features {
+    fn from(features: vk::PhysicalDeviceVulkan14Features<'_>) -> Self {
+        Self {
+            index_type_uint8: features.index_type_uint8 == vk::TRUE,
+            push_descriptor: features.push_descriptor == vk::TRUE,
+            maintenance5: features.maintenance5 == vk::TRUE,
+            maintenance6: features.maintenance6 == vk::TRUE,
         }
     }
 }

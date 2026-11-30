@@ -4,7 +4,7 @@ use {
         device::Device,
         shader::{Sampler, SamplerInfo},
     },
-    ash::vk,
+    ash::vk::{self, TaggedStructure as _},
     log::warn,
     std::{
         collections::{HashMap, hash_map::Entry},
@@ -93,7 +93,7 @@ impl DescriptorSetLayout {
         }
 
         if binding_flags.iter().any(|flags| !flags.is_empty()) {
-            create_info = create_info.push_next(&mut binding_flags_info);
+            create_info = create_info.push(&mut binding_flags_info);
         }
 
         let handle = unsafe {

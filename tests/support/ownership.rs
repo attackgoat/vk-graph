@@ -7,7 +7,7 @@
 
 use {
     super::validation::ValidationSettings,
-    ash::vk,
+    ash::vk::{self, TaggedStructure as _},
     vk_graph::{
         Graph,
         driver::{
@@ -77,7 +77,7 @@ impl OwnershipSubmissions {
                 vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             result.gate = Some(unsafe {
                 device.create_semaphore(
-                    &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
+                    &vk::SemaphoreCreateInfo::default().push(&mut timeline),
                     None,
                 )
             }?);

@@ -132,23 +132,26 @@ for physical_device in physical_devices {
 ### Native Device Usage
 
 Some scenarios require the Vulkan instance and/or device be created by other code and accepted for
-use by `vk-graph`:
+use by `vk-graph`. When importing an instance, pass the API version requested at instance creation.
+Keep the native instance alive until the imported wrapper, its clones, and all dependent devices
+have been dropped.
 
 ```rust
 # use vk_graph::Graph;
 # use vk_graph::driver::DriverError;
 # use vk_graph::driver::ash::{self, vk};
 # use vk_graph::driver::device::Device;
-# use vk_graph::driver::instance::Instance;
+# use vk_graph::driver::instance::{ApiVersion, Instance};
 # use vk_graph::driver::physical_device::PhysicalDevice;
 # fn test() -> Result<(), DriverError> {
-// Native ash types from somewhere else
+// Values from the native Vulkan setup
 let entry: ash::Entry = todo!();
 let instance: vk::Instance = todo!();
+let api_version: ApiVersion = todo!();
 let physical_device: vk::PhysicalDevice = todo!();
 
 // vk-graph types
-let instance = Instance::try_from_entry(entry, instance)?;
+let instance = Instance::try_from_entry(entry, instance, api_version)?;
 let physical_device = unsafe { PhysicalDevice::try_from_ash(&instance, physical_device) }?;
 
 // Use our PhysicalDevice to create a native ash::Device (OpenXR requires this)

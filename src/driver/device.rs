@@ -377,7 +377,7 @@ impl Device {
         );
 
         unsafe {
-            if this.physical.instance.info.api_version >= ApiVersion::Vulkan13 {
+            if this.physical.api_version >= ApiVersion::Vulkan13 {
                 this.cmd_pipeline_barrier2(command_buffer, dependency_info);
             } else {
                 let khr_synchronization2 = Device::expect_vk_khr_synchronization2(this);
@@ -757,7 +757,7 @@ impl Device {
         assert!(this.physical.vk_khr_synchronization2);
 
         unsafe {
-            if this.physical.instance.info.api_version >= ApiVersion::Vulkan13 {
+            if this.physical.api_version >= ApiVersion::Vulkan13 {
                 // Support derived from Vulkan v1.3 implementation
                 this.queue_submit2(queue, submits, fence)
             } else {
@@ -993,6 +993,8 @@ impl Device {
 
     /// Loads an existing `ash` Vulkan device that may have been created by other means.
     ///
+    /// The wrapper takes ownership on success. On error, the caller still owns the device.
+    ///
     /// # Safety
     ///
     /// `device` must have been created from `physical_device` and must have all queues,
@@ -1050,13 +1052,13 @@ impl Device {
             queues.push(queue_family.into_boxed_slice());
         }
 
-        let vk_ext_debug_utils = Some(ext::debug_utils::Device::new(
+        let vk_ext_debug_utils = Some(ext::debug_utils::Device::load(
             &physical_device.instance,
             &device,
         ));
         let vk_ext_private_data = physical_device
             .vk_ext_private_data
-            .then(|| ext::private_data::Device::new(&physical_device.instance, &device));
+            .then(|| ext::private_data::Device::load(&physical_device.instance, &device));
         let vk_ext_private_data_slot = vk_ext_private_data
             .as_ref()
             .map(|vk_ext_private_data| unsafe {
@@ -1077,11 +1079,11 @@ impl Device {
             .vk_ext_opacity_micromap
             .as_ref()
             .is_some_and(|ext| ext.features.micromap)
-            .then(|| ext::opacity_micromap::Device::new(&physical_device.instance, &device));
+            .then(|| ext::opacity_micromap::Device::load(&physical_device.instance, &device));
         let vk_khr_present_wait = physical_device
             .vk_khr_present_wait
             .is_some()
-            .then(|| khr::present_wait::Device::new(&physical_device.instance, &device));
+            .then(|| khr::present_wait::Device::load(&physical_device.instance, &device));
         let vk_khr_present_wait2 = physical_device
             .vk_khr_present_wait2
             .then(|| wsi::load_present_wait2(&physical_device.instance, &device))
@@ -1092,30 +1094,36 @@ impl Device {
             .flatten();
         let vk_nv_low_latency2 = physical_device
             .vk_nv_low_latency2
-            .then(|| nv::low_latency2::Device::new(&physical_device.instance, &device));
+            .then(|| nv::low_latency2::Device::load(&physical_device.instance, &device));
         let vk_khr_surface = physical_device.vk_khr_swapchain.then(|| {
             let entry = Instance::entry(&physical_device.instance);
-            khr::surface::Instance::new(entry, &physical_device.instance)
+            khr::surface::Instance::load(entry, &physical_device.instance)
         });
         let vk_khr_swapchain = physical_device
             .vk_khr_swapchain
-            .then(|| khr::swapchain::Device::new(&physical_device.instance, &device));
+            .then(|| khr::swapchain::Device::load(&physical_device.instance, &device));
         let vk_khr_acceleration_structure = physical_device
             .vk_khr_acceleration_structure
             .is_some()
-            .then(|| khr::acceleration_structure::Device::new(&physical_device.instance, &device));
+            .then(|| khr::acceleration_structure::Device::load(&physical_device.instance, &device));
         let vk_khr_ray_tracing_pipeline = physical_device
             .vk_khr_ray_tracing_pipeline
             .as_ref()
             .is_some_and(|ext| ext.features.ray_tracing_pipeline)
-            .then(|| khr::ray_tracing_pipeline::Device::new(&physical_device.instance, &device));
-        let vk_khr_synchronization2 = physical_device
-            .vk_khr_synchronization2
-            .then(|| khr::synchronization2::Device::new(&physical_device.instance, &device));
+            .then(|| khr::ray_tracing_pipeline::Device::load(&physical_device.instance, &device));
+        let vk_khr_synchronization2 = (physical_device.vk_khr_synchronization2
+            && physical_device.api_version < ApiVersion::Vulkan13)
+            .then(|| khr::synchronization2::Device::load(&physical_device.instance, &device));
 
         let pipeline_cache =
             unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
                 .map_err(|err| {
+                    if let (Some(private_data), Some(slot)) =
+                        (&vk_ext_private_data, vk_ext_private_data_slot)
+                    {
+                        unsafe { private_data.destroy_private_data_slot(slot, None) };
+                    }
+
                     warn!("unable to create pipeline cache: {err}");
 
                     DriverError::Unsupported
@@ -1159,7 +1167,7 @@ impl Device {
         this.inner.vk_ext_present_timing.as_ref()
     }
 
-    pub(crate) fn present_wait2(this: &Self) -> Option<wsi::raw::PFN_vkWaitForPresent2KHR> {
+    pub(crate) fn present_wait2(this: &Self) -> Option<vk::PFN_vkWaitForPresent2KHR> {
         this.inner.vk_khr_present_wait2
     }
 
@@ -1489,7 +1497,7 @@ struct DeviceInner {
     vk_ext_private_data: Option<ext::private_data::Device>,
     vk_khr_acceleration_structure: Option<khr::acceleration_structure::Device>,
     vk_khr_present_wait: Option<khr::present_wait::Device>,
-    vk_khr_present_wait2: Option<wsi::raw::PFN_vkWaitForPresent2KHR>,
+    vk_khr_present_wait2: Option<vk::PFN_vkWaitForPresent2KHR>,
     vk_khr_ray_tracing_pipeline: Option<khr::ray_tracing_pipeline::Device>,
     vk_khr_surface: Option<khr::surface::Instance>,
     vk_khr_swapchain: Option<khr::swapchain::Device>,

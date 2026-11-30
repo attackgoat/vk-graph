@@ -7,7 +7,7 @@ use {
         graphics::{DepthStencilInfo, GraphicsPipeline},
         image::SampleCount,
     },
-    ash::vk::{self, Handle},
+    ash::vk::{self, Handle, TaggedStructure as _},
     log::{trace, warn},
     smallvec::SmallVec,
     std::{
@@ -217,7 +217,7 @@ impl RenderPass {
                 *depth_stencil_resolve = depth_stencil_resolve.depth_stencil_resolve_attachment(
                     &subpass_attachments[depth_stencil_resolve_idx],
                 );
-                desc = desc.push_next(depth_stencil_resolve);
+                desc = desc.push(depth_stencil_resolve);
             }
 
             subpasses.push(
@@ -307,7 +307,7 @@ impl RenderPass {
             .width(attachments[0].width)
             .height(attachments[0].height)
             .layers(layers)
-            .push_next(&mut imageless_info);
+            .push(&mut imageless_info);
         create_info.attachment_count = self.info.attachments.len() as _;
 
         let framebuffer =

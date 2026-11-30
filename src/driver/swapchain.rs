@@ -9,9 +9,8 @@ use {
         device::Device,
         fence::Fence,
         image::{Image, ImageInfo},
-        wsi::{self, raw},
     },
-    ash::vk::{self, Handle as _},
+    ash::vk::{self, Handle as _, TaggedStructure as _},
     derive_builder::Builder,
     log::{Level, debug, info, log, trace, warn},
     smallvec::SmallVec,
@@ -27,10 +26,6 @@ use {
         time::{Duration, Instant},
     },
 };
-
-/// `VK_PRESENT_MODE_FIFO_LATEST_READY_KHR`.
-pub const FIFO_LATEST_READY: vk::PresentModeKHR =
-    vk::PresentModeKHR::from_raw(raw::PresentModeKHR::FIFO_LATEST_READY.as_raw());
 
 const SHUTDOWN_PRESENT_TIMEOUT_NS: u64 = 250_000_000;
 
@@ -424,16 +419,16 @@ pub enum PresentTimingStage {
 }
 
 impl PresentTimingStage {
-    fn nearest(stages: raw::PresentStageFlagsEXT) -> Option<Self> {
+    fn nearest(stages: vk::PresentStageFlagsEXT) -> Option<Self> {
         [Self::FirstPixelVisible, Self::FirstPixelOut]
             .into_iter()
             .find(|stage| stages.contains(stage.flags()))
     }
 
-    fn flags(self) -> raw::PresentStageFlagsEXT {
+    fn flags(self) -> vk::PresentStageFlagsEXT {
         match self {
-            Self::FirstPixelOut => raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT,
-            Self::FirstPixelVisible => raw::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE,
+            Self::FirstPixelOut => vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT,
+            Self::FirstPixelVisible => vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE,
         }
     }
 }
@@ -1140,7 +1135,7 @@ impl Swapchain {
 
                 PresentFailure::OutOfDate
             }
-            wsi::TIMING_QUEUE_FULL => {
+            vk::Result::ERROR_PRESENT_TIMING_QUEUE_FULL_EXT => {
                 warn!("present timing queue full; recreating without timing");
 
                 PresentFailure::OutOfDate
@@ -1369,28 +1364,21 @@ impl Swapchain {
         let mut present_id_info;
         if present_ids.iter().any(|present_id| *present_id != 0) {
             present_id_info = vk::PresentIdKHR::default().present_ids(&present_ids);
-            vk_present_info = vk_present_info.push_next(&mut present_id_info);
+            vk_present_info = vk_present_info.push(&mut present_id_info);
         }
 
-        let mut id2 = raw::PresentId2KHR {
-            swapchain_count: present_count as u32,
-            present_ids: present_ids2.as_ptr(),
-            ..Default::default()
-        };
+        let mut id2 = vk::PresentId2KHR::default().present_ids(&present_ids2);
         if present_ids2.iter().any(|present_id| *present_id != 0) {
-            wsi::push_next!(vk_present_info, id2);
+            vk_present_info = vk_present_info.push(&mut id2);
         }
 
-        let mut timings = raw::PresentTimingsInfoEXT {
-            swapchain_count: 1,
-            timing_infos: timing.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-            ..Default::default()
-        };
-        if timing.is_some() {
-            wsi::push_next!(vk_present_info, timings);
+        let mut timings;
+        if let Some(timing) = &timing {
+            timings = vk::PresentTimingsInfoEXT::default().timing_infos(slice::from_ref(timing));
+            vk_present_info = vk_present_info.push(&mut timings);
         }
 
-        let mut meter = raw::SetPresentConfigNV {
+        let mut meter = vk::SetPresentConfigNV {
             num_frames_per_batch: options
                 .meter_frames
                 .filter(|count| (1..=8).contains(count))
@@ -1400,7 +1388,7 @@ impl Swapchain {
         };
         let metered = device.physical.vk_nv_present_metering && meter.num_frames_per_batch != 0;
         if metered {
-            wsi::push_next!(vk_present_info, meter);
+            vk_present_info = vk_present_info.push(&mut meter);
         }
 
         let present = Device::with_queue(&device, queue_family_index, queue_index, |queue| {
@@ -1426,7 +1414,7 @@ impl Swapchain {
             );
         }
 
-        let timing_queue_full = present == Err(wsi::TIMING_QUEUE_FULL);
+        let timing_queue_full = present == Err(vk::Result::ERROR_PRESENT_TIMING_QUEUE_FULL_EXT);
         let mut failure = present.err().map(Self::map_present_failure);
         // An engine rejection still enqueues the semaphore waits. OOM leaves them untouched.
         let enqueued_waits = present.is_ok()
@@ -1435,7 +1423,7 @@ impl Swapchain {
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR
                     | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
                     | vk::Result::ERROR_SURFACE_LOST_KHR
-                    | wsi::TIMING_QUEUE_FULL)
+                    | vk::Result::ERROR_PRESENT_TIMING_QUEUE_FULL_EXT)
             );
         let aggregate_result = match present {
             Ok(false) => Some(PresentResult::QueuedOptimal),
@@ -1683,7 +1671,7 @@ impl Swapchain {
     fn prepare_present_timing(
         &mut self,
         options: PresentOptions,
-    ) -> Option<raw::PresentTimingInfoEXT> {
+    ) -> Option<vk::PresentTimingInfoEXT<'static>> {
         let timing = self.live.timing.as_mut()?;
         match timing.prepare(
             &self.surface.device,
@@ -2440,20 +2428,10 @@ impl SwapchainState {
             },
             PresentWaitBackend::Wait2 => {
                 let wait = Device::present_wait2(device).expect("missing VK_KHR_present_wait2");
-                let info = raw::PresentWait2InfoKHR {
-                    present_id,
-                    timeout,
-                    ..Default::default()
-                };
-                let result = unsafe {
-                    wait(
-                        wsi::device_handle(device),
-                        wsi::swapchain_handle(swapchain),
-                        &info,
-                    )
-                };
-
-                wsi::result(result).result()
+                let info = vk::PresentWait2InfoKHR::default()
+                    .present_id(present_id)
+                    .timeout(timeout);
+                unsafe { wait(device.handle(), swapchain, &info) }.result()
             }
         };
         match result {
@@ -2641,7 +2619,9 @@ impl SwapchainState {
 
         let timed_mode = matches!(
             create.present_mode,
-            vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED | FIFO_LATEST_READY
+            vk::PresentModeKHR::FIFO
+                | vk::PresentModeKHR::FIFO_RELAXED
+                | vk::PresentModeKHR::FIFO_LATEST_READY
         );
         let support = surface
             .presentation_support(
@@ -2654,19 +2634,17 @@ impl SwapchainState {
                 Default::default()
             });
         let timing_stage = PresentTimingStage::nearest(support.timing_stages);
-        let mut flags = raw::SwapchainCreateFlagsKHR::empty();
         if support.id2 {
-            flags |= raw::SwapchainCreateFlagsKHR::PRESENT_ID_2;
+            create.flags |= vk::SwapchainCreateFlagsKHR::PRESENT_ID_2;
         }
 
         if support.wait2 {
-            flags |= raw::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
+            create.flags |= vk::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
         }
 
         if timing_stage.is_some() {
-            flags |= raw::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
+            create.flags |= vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
         }
-        create.flags |= vk::SwapchainCreateFlagsKHR::from_raw(flags.bits());
 
         let enable_low_latency = support.latency_modes.contains(&create.present_mode);
         if requested_info.low_latency && !enable_low_latency {
@@ -2679,7 +2657,7 @@ impl SwapchainState {
         let mut latency_create =
             vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
         if enable_low_latency {
-            create = create.push_next(&mut latency_create);
+            create = create.push(&mut latency_create);
         }
 
         let vk_khr_swapchain = Device::expect_vk_khr_swapchain(device);
