@@ -562,6 +562,10 @@ pub struct PhysicalDevice {
     /// _Note:_ This field is read-only.
     pub vk_khr_synchronization2: bool,
 
+    /// Cluster acceleration structure limits, when the extension and its dependencies are supported.
+    pub vk_nv_cluster_acceleration_structure:
+        Option<super::cluster_accel_struct::ClusterAccelerationStructureProperties>,
+
     pub(crate) vk_ext_present_timing: bool,
     pub(crate) vk_khr_present_id2: bool,
     pub(crate) vk_khr_present_mode_fifo_latest_ready: bool,
@@ -637,6 +641,10 @@ impl PhysicalDevice {
 
         if self.vk_nv_low_latency2 {
             enabled_ext_names.push(ash_nv::low_latency2::NAME.as_ptr());
+        }
+
+        if self.vk_nv_cluster_acceleration_structure.is_some() {
+            enabled_ext_names.push(ash_nv::cluster_acceleration_structure::NAME.as_ptr());
         }
 
         if self.vk_nv_present_metering {
@@ -716,6 +724,8 @@ impl PhysicalDevice {
         });
         let mut acceleration_structure_features =
             vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut cluster_features =
+            vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV::default();
         let mut index_type_uint8_features = vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default();
         let mut opacity_micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
         let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
@@ -737,6 +747,10 @@ impl PhysicalDevice {
 
         if self.vk_khr_acceleration_structure.is_some() {
             features = features.push(&mut acceleration_structure_features);
+        }
+
+        if self.vk_nv_cluster_acceleration_structure.is_some() {
+            features = features.push(&mut cluster_features);
         }
 
         if enable_index_type_uint8_extension {
@@ -955,6 +969,14 @@ impl PhysicalDevice {
             extension_names.contains(vk_extension_name(ash_khr::ray_query::NAME));
         let vk_khr_ray_tracing_pipeline =
             extension_names.contains(vk_extension_name(ash_khr::ray_tracing_pipeline::NAME));
+        let cluster_revision = extension_properties
+            .iter()
+            .find(|ext| {
+                ext.extension_name_as_c_str() == Ok(ash_nv::cluster_acceleration_structure::NAME)
+            })
+            .map_or(0, |ext| ext.spec_version);
+        // Revision 2 changed the layout of device-resident command inputs.
+        let has_cluster_extension = cluster_revision >= 2 && vk_khr_acceleration_structure;
         let vk_khr_swapchain = instance.khr_surface
             && extension_names.contains(vk_extension_name(ash_khr::swapchain::NAME));
         let surface_capabilities2 = vk_khr_swapchain && instance.khr_get_surface_capabilities2;
@@ -980,6 +1002,8 @@ impl PhysicalDevice {
         let mut properties_v1_2 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut accel_struct_properties =
             vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut cluster_properties =
+            vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV::default();
         let mut depth_stencil_resolve_properties =
             vk::PhysicalDeviceDepthStencilResolveProperties::default();
         let mut opacity_micromap_properties =
@@ -996,6 +1020,10 @@ impl PhysicalDevice {
 
         if vk_khr_acceleration_structure {
             properties = properties.push(&mut accel_struct_properties);
+        }
+
+        if has_cluster_extension {
+            properties = properties.push(&mut cluster_properties);
         }
 
         if vk_khr_ray_tracing_pipeline {
@@ -1048,6 +1076,8 @@ impl PhysicalDevice {
         let mut features_v1_4 = vk::PhysicalDeviceVulkan14Features::default();
         let mut acceleration_structure_features =
             vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut cluster_features =
+            vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV::default();
         let mut index_type_u8_features = vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default();
         let mut opacity_micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
         let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
@@ -1069,6 +1099,10 @@ impl PhysicalDevice {
 
         if vk_khr_acceleration_structure {
             features = features.push(&mut acceleration_structure_features);
+        }
+
+        if has_cluster_extension {
+            features = features.push(&mut cluster_features);
         }
 
         if api_version >= ApiVersion::Vulkan14 {
@@ -1177,6 +1211,25 @@ impl PhysicalDevice {
                 features: ray_tracing_pipeline_features.into(),
                 properties: ray_tracing_pipeline_properties.into(),
             });
+        let vk_nv_cluster_acceleration_structure = (has_cluster_extension
+            && cluster_features.cluster_acceleration_structure == vk::TRUE
+            && acceleration_structure_features.acceleration_structure == vk::TRUE
+            && features_v1_2.buffer_device_address
+            && vk_khr_synchronization2)
+            .then(
+                || super::cluster_accel_struct::ClusterAccelerationStructureProperties {
+                    revision: cluster_revision,
+                    max_vertices_per_cluster: cluster_properties.max_vertices_per_cluster,
+                    max_triangles_per_cluster: cluster_properties.max_triangles_per_cluster,
+                    scratch_alignment: cluster_properties.cluster_scratch_byte_alignment,
+                    cluster_alignment: cluster_properties.cluster_byte_alignment,
+                    template_alignment: cluster_properties.cluster_template_byte_alignment,
+                    bottom_level_alignment: cluster_properties.cluster_bottom_level_byte_alignment,
+                    template_bounds_alignment: cluster_properties
+                        .cluster_template_bounds_byte_alignment,
+                    max_geometry_index: cluster_properties.max_cluster_geometry_index,
+                },
+            );
 
         Ok(Self {
             api_version,
@@ -1208,6 +1261,7 @@ impl PhysicalDevice {
             vk_khr_present_id2,
             vk_khr_present_mode_fifo_latest_ready,
             vk_khr_present_wait2,
+            vk_nv_cluster_acceleration_structure,
             vk_nv_low_latency2,
             vk_nv_present_metering,
         })

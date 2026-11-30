@@ -9,7 +9,7 @@ use {
         shader::{DescriptorBindingMap, PipelineDescriptorInfo, Shader},
     },
     crate::{driver::DescriptorSetLayout, lazy_str},
-    ash::vk::{self, Handle},
+    ash::vk::{self, Handle, TaggedStructure as _},
     derive_builder::Builder,
     log::warn,
     std::{
@@ -110,6 +110,16 @@ impl RayTracingPipeline {
         }
 
         let info = info.into();
+        if info.cluster_acceleration_structure
+            && device.cluster_acceleration_structure_extension().is_none()
+        {
+            warn!(
+                "unsupported ray tracing pipeline creation: missing cluster acceleration structures"
+            );
+
+            return Err(DriverError::Unsupported);
+        }
+
         if info.opacity_micromap
             && !device
                 .physical
@@ -231,30 +241,37 @@ impl RayTracingPipeline {
 
             let khr_ray_tracing_pipeline = Device::expect_vk_khr_ray_tracing_pipeline(device);
 
+            let dynamic_state =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let mut cluster_info =
+                vk::RayTracingPipelineClusterAccelerationStructureCreateInfoNV::default()
+                    .allow_cluster_acceleration_structure(true);
+            let mut create_info = vk::RayTracingPipelineCreateInfoKHR::default()
+                .flags(if info.opacity_micromap {
+                    vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT
+                } else {
+                    vk::PipelineCreateFlags::empty()
+                })
+                .stages(&shader_stages)
+                .groups(&shader_groups)
+                .max_pipeline_ray_recursion_depth(
+                    info.max_ray_recursion_depth.min(
+                        device
+                            .physical
+                            .expect_ray_tracing_pipeline_properties()
+                            .max_ray_recursion_depth,
+                    ),
+                )
+                .layout(layout)
+                .dynamic_state(&dynamic_state);
+            if info.cluster_acceleration_structure {
+                create_info = create_info.push(&mut cluster_info);
+            }
+
             let handle = khr_ray_tracing_pipeline.create_ray_tracing_pipelines(
                 vk::DeferredOperationKHR::null(),
                 Device::pipeline_cache(device),
-                &[vk::RayTracingPipelineCreateInfoKHR::default()
-                    .flags(if info.opacity_micromap {
-                        vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT
-                    } else {
-                        vk::PipelineCreateFlags::empty()
-                    })
-                    .stages(&shader_stages)
-                    .groups(&shader_groups)
-                    .max_pipeline_ray_recursion_depth(
-                        info.max_ray_recursion_depth.min(
-                            device
-                                .physical
-                                .expect_ray_tracing_pipeline_properties()
-                                .max_ray_recursion_depth,
-                        ),
-                    )
-                    .layout(layout)
-                    .dynamic_state(
-                        &vk::PipelineDynamicStateCreateInfo::default()
-                            .dynamic_states(&dynamic_states),
-                    )],
+                &[create_info],
                 None,
             );
 
@@ -492,6 +509,12 @@ pub struct RayTracingPipelineInfo {
     #[builder(default)]
     pub bindless_update_after_bind: bool,
 
+    /// Allow tracing top-level structures that reference cluster BLASes.
+    ///
+    /// Requires `VK_NV_cluster_acceleration_structure`.
+    #[builder(default)]
+    pub cluster_acceleration_structure: bool,
+
     /// Allow [setting the stack size dynamically] for a ray tracing pipeline.
     ///
     /// When set, you must manually set the stack size during ray tracing commands using
@@ -527,6 +550,7 @@ impl RayTracingPipelineInfo {
         RayTracingPipelineInfoBuilder {
             bindless_descriptor_count: Some(self.bindless_descriptor_count),
             bindless_update_after_bind: Some(self.bindless_update_after_bind),
+            cluster_acceleration_structure: Some(self.cluster_acceleration_structure),
             dynamic_stack_size: Some(self.dynamic_stack_size),
             max_ray_recursion_depth: Some(self.max_ray_recursion_depth),
             opacity_micromap: Some(self.opacity_micromap),
@@ -539,6 +563,7 @@ impl Default for RayTracingPipelineInfo {
         Self {
             bindless_descriptor_count: 8192,
             bindless_update_after_bind: false,
+            cluster_acceleration_structure: false,
             dynamic_stack_size: false,
             max_ray_recursion_depth: 16,
             opacity_micromap: false,

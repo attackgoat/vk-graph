@@ -49,6 +49,7 @@
 
 pub mod accel_struct;
 pub mod buffer;
+pub mod cluster_accel_struct;
 pub mod cmd_buf;
 pub mod compute;
 pub mod descriptor_set;

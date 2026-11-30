@@ -3,6 +3,9 @@ use {
         AnyAccelerationStructureNode, AnyMicromapNode, AnyResource, Execution, ResourceNode,
         driver::{
             accel_struct::{AccelerationStructureGeometry, AccelerationStructureGeometryMarshaler},
+            cluster_accel_struct::{
+                ClusterAccelerationStructureInput, ClusterAccelerationStructureMemory,
+            },
             device::Device,
             micromap::OpacityMicromapUsage,
         },
@@ -155,6 +158,54 @@ impl<'a> CommandRef<'a> {
             #[cfg(feature = "checked")]
             graph_id: exec.stream_graph_id.unwrap_or(graph_id),
         }
+    }
+
+    /// Records an indirect cluster build or move.
+    ///
+    /// # Safety
+    ///
+    /// The `vkCmdBuildClusterAccelerationStructureIndirectNV` validity requirements must hold,
+    /// including the bound pipeline requirements and the flags, alignment, ranges, and sizes of
+    /// all indirectly addressed buffers. All inputs and outputs, including addresses read from
+    /// device memory, must remain live through execution. Use a matching build-size query.
+    /// Declare graph accesses for the indirect inputs, destinations, scratch, and cluster/template
+    /// references; device addresses alone do not retain or synchronize resources. Dependent
+    /// operations need separate, synchronized commands.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the logical device does not support the requested cluster operation.
+    pub unsafe fn build_cluster_acceleration_structures_indirect(
+        &self,
+        input: &ClusterAccelerationStructureInput<'_>,
+        memory: ClusterAccelerationStructureMemory,
+    ) -> &Self {
+        let device = &self.cmd.device;
+        assert!(
+            input.supported(device),
+            "cluster acceleration operation unsupported"
+        );
+        let ext = device.cluster_acceleration_structure_extension().unwrap();
+
+        input.with_vk(|input| {
+            let info = vk::ClusterAccelerationStructureCommandsInfoNV::default()
+                .input(input)
+                .address_resolution_flags(memory.address_resolution)
+                .dst_addresses_array(memory.destination_addresses)
+                .dst_implicit_data(memory.destination_base)
+                .dst_sizes_array(memory.destination_sizes)
+                .scratch_data(memory.scratch)
+                .src_infos_array(memory.source_infos)
+                .src_infos_count(memory.source_count);
+            unsafe {
+                (ext.fp()
+                    .cmd_build_cluster_acceleration_structure_indirect_nv)(
+                    self.cmd.handle, &info
+                );
+            }
+        });
+
+        self
     }
 
     /// Builds or updates a batch of acceleration structures, with one range per geometry.
