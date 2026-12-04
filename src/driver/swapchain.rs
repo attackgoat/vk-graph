@@ -1258,7 +1258,7 @@ impl Swapchain {
         queue_family_index: u32,
         queue_index: u32,
         present_info: impl IntoIterator<Item = PresentInfo<'a>>,
-        defer_retirement: bool,
+        skip_prior_present_wait: bool,
         options: PresentOptions,
     ) -> Result<PresentBatch, PresentBatchError> {
         let mut present_info = present_info.into_iter().collect::<Vec<_>>();
@@ -1280,7 +1280,7 @@ impl Swapchain {
             }
 
             info.swapchain.validate_present_info(&info.image, queue)?;
-            if !defer_retirement {
+            if !skip_prior_present_wait {
                 info.swapchain
                     .live
                     .wait_for_present_idx(
@@ -1492,18 +1492,6 @@ impl Swapchain {
                 signal.needs_idle |= !queued || wait_without_id;
                 signal.needs_submit = true;
                 signal.present_pending = true;
-
-                if queued
-                    && !defer_retirement
-                    && let Err(err) =
-                        Device::with_queue(&device, queue_family_index, queue_index, |handle| {
-                            signal.submit(&device, handle)
-                        })
-                {
-                    failure.get_or_insert_with(|| {
-                        Self::present_failure_from_swapchain_error(err.into())
-                    });
-                }
             }
         }
 
