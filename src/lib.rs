@@ -88,7 +88,6 @@ use {
         fmt::{Debug, Formatter},
         mem,
         ops::{Deref, DerefMut, Range},
-        slice::Iter,
         sync::{
             Arc,
             atomic::{AtomicU8, Ordering},
@@ -775,21 +774,31 @@ impl ExecutionAccess {
         }
     }
 
+    fn entries(&self) -> &[NodeAccess] {
+        match self {
+            Self::Building(builder) => &builder.entries,
+            Self::Frozen(frozen) => &frozen.entries,
+        }
+    }
+
     fn freeze(&mut self) {
         let Self::Building(builder) = self else {
             return;
         };
 
-        let ExecutionAccessBuilder { entries, lookup } = mem::take(builder);
-        let entries = entries
-            .into_iter()
-            .map(|entry| NodeAccess {
-                node_idx: entry.node_idx,
-                accesses: entry.accesses.into_vec().into_boxed_slice(),
-            })
-            .collect();
+        let ExecutionAccessBuilder {
+            mut entries,
+            lookup,
+        } = mem::take(builder);
+        // Frozen streams can outlive the builder. Release spare capacity in wide access lists.
+        for entry in &mut entries {
+            entry.accesses.shrink_to_fit();
+        }
 
-        *self = Self::Frozen(FrozenExecutionAccess { entries, lookup });
+        *self = Self::Frozen(FrozenExecutionAccess {
+            entries: entries.into_boxed_slice(),
+            lookup,
+        });
     }
 
     fn get_mut(&mut self, node_idx: &NodeIndex) -> Option<&mut [SubresourceAccess]> {
@@ -804,25 +813,28 @@ impl ExecutionAccess {
             .map(|entry_idx| builder.entries[entry_idx].accesses.as_mut_slice())
     }
 
-    fn iter(&self) -> ExecutionAccessIter<'_> {
-        match self {
-            Self::Building(builder) => ExecutionAccessIter::Building(builder.entries.iter()),
-            Self::Frozen(frozen) => ExecutionAccessIter::Frozen(frozen.entries.iter()),
-        }
+    fn iter(&self) -> impl ExactSizeIterator<Item = (NodeIndex, &[SubresourceAccess])> {
+        self.entries()
+            .iter()
+            .map(|entry| (entry.node_idx, entry.accesses.as_slice()))
     }
 
     fn push(&mut self, node_idx: NodeIndex, access: SubresourceAccess) {
         self.extend(node_idx, std::iter::once(access));
     }
 
-    fn extend(&mut self, node_idx: NodeIndex, accesses: impl IntoIterator<Item = SubresourceAccess>) {
+    fn extend(
+        &mut self,
+        node_idx: NodeIndex,
+        accesses: impl IntoIterator<Item = SubresourceAccess>,
+    ) {
         let Self::Building(builder) = self else {
             panic!("execution accesses are frozen")
         };
 
         let idx = *builder.lookup.entry(node_idx).or_insert_with(|| {
             let idx = builder.entries.len();
-            builder.entries.push(NodeAccessBuilder {
+            builder.entries.push(NodeAccess {
                 node_idx,
                 accesses: Default::default(),
             });
@@ -833,41 +845,25 @@ impl ExecutionAccess {
     }
 
     fn remap_nodes(&mut self, node_map: &[NodeIndex]) {
-        match self {
-            Self::Building(builder) => {
-                for entry in &mut builder.entries {
-                    entry.node_idx = node_map[entry.node_idx];
-                }
-
-                builder.lookup = builder
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, entry)| (entry.node_idx, idx))
-                    .collect();
-            }
-            Self::Frozen(frozen) => {
-                for entry in frozen.entries.iter_mut() {
-                    entry.node_idx = node_map[entry.node_idx];
-                }
-
-                frozen.lookup = frozen
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, entry)| (entry.node_idx, idx))
-                    .collect();
-            }
+        let (entries, lookup) = match self {
+            Self::Building(builder) => (builder.entries.as_mut_slice(), &mut builder.lookup),
+            Self::Frozen(frozen) => (frozen.entries.as_mut(), &mut frozen.lookup),
+        };
+        for entry in entries.iter_mut() {
+            entry.node_idx = node_map[entry.node_idx];
         }
+
+        *lookup = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.node_idx, idx))
+            .collect();
     }
 }
 
 impl Debug for ExecutionAccess {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Building(builder) => builder.entries.fmt(f),
-            Self::Frozen(frozen) => frozen.entries.fmt(f),
-        }
+        self.entries().fmt(f)
     }
 }
 
@@ -879,43 +875,8 @@ impl Default for ExecutionAccess {
 
 #[derive(Clone, Debug, Default)]
 struct ExecutionAccessBuilder {
-    entries: Vec<NodeAccessBuilder>,
+    entries: Vec<NodeAccess>,
     lookup: HashMap<NodeIndex, usize>,
-}
-
-enum ExecutionAccessIter<'a> {
-    Building(Iter<'a, NodeAccessBuilder>),
-    Frozen(Iter<'a, NodeAccess>),
-}
-
-impl<'a> Iterator for ExecutionAccessIter<'a> {
-    type Item = (NodeIndex, &'a [SubresourceAccess]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            ExecutionAccessIter::Building(iter) => iter
-                .next()
-                .map(|entry| (entry.node_idx, entry.accesses.as_slice())),
-            ExecutionAccessIter::Frozen(iter) => iter
-                .next()
-                .map(|entry| (entry.node_idx, entry.accesses.as_ref())),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.len();
-
-        (len, Some(len))
-    }
-}
-
-impl ExactSizeIterator for ExecutionAccessIter<'_> {
-    fn len(&self) -> usize {
-        match self {
-            ExecutionAccessIter::Building(iter) => iter.len(),
-            ExecutionAccessIter::Frozen(iter) => iter.len(),
-        }
-    }
 }
 
 #[derive(Clone, Default)]
@@ -2037,13 +1998,8 @@ pub trait Node: private::NodeSealed {
 #[derive(Clone, Debug)]
 struct NodeAccess {
     node_idx: NodeIndex,
-    accesses: Box<[SubresourceAccess]>,
-}
-
-#[derive(Clone, Debug)]
-struct NodeAccessBuilder {
-    node_idx: NodeIndex,
-    accesses: SmallVec<[SubresourceAccess; 2]>,
+    // The common single declaration stays inline from command construction through recording.
+    accesses: SmallVec<[SubresourceAccess; 1]>,
 }
 
 mod private {
@@ -2518,6 +2474,38 @@ mod test {
         assert!(rebound.contains(9));
         assert!(!rebound.contains(3));
         assert_eq!(rebound.iter().next().unwrap().1.len(), 2);
+    }
+
+    #[test]
+    fn freezing_mixed_access_counts_preserves_node_and_range_order() {
+        use super::{
+            ExecutionAccess, SubresourceAccess, cmd::SubresourceRange, driver::sync::AccessType,
+        };
+
+        let declarations = [(2, 1), (0, 0), (3, 8), (1, 2)];
+        let mut accesses = ExecutionAccess::default();
+        for (node, count) in declarations {
+            accesses.extend(
+                node,
+                (0..count as u64).map(|start| SubresourceAccess {
+                    access: AccessType::TransferRead,
+                    subresource: SubresourceRange::Buffer((start..start + 1).into()),
+                }),
+            );
+        }
+
+        accesses.freeze();
+        assert_eq!(accesses.iter().len(), declarations.len());
+        for ((node, ranges), (expected_node, count)) in accesses.iter().zip(declarations) {
+            assert_eq!(node, expected_node);
+            assert!(accesses.contains(node));
+            assert_eq!(ranges.len(), count);
+            for (index, access) in ranges.iter().enumerate() {
+                assert_eq!(access.access, AccessType::TransferRead);
+                assert!(matches!(access.subresource, SubresourceRange::Buffer(range)
+                    if range.start == index as u64 && range.end == index as u64 + 1));
+            }
+        }
     }
 
     #[test]

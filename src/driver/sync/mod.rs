@@ -494,10 +494,7 @@ pub fn get_image_memory_barrier<'a>(
     vk::PipelineStageFlags,
     vk::ImageMemoryBarrier<'a>,
 ) {
-    let mut src_stages = vk::PipelineStageFlags::empty();
-    let mut dst_stages = vk::PipelineStageFlags::empty();
-
-    let mut image_barrier = vk::ImageMemoryBarrier {
+    let image_barrier = vk::ImageMemoryBarrier {
         src_queue_family_index: barrier.src_queue_family_index,
         dst_queue_family_index: barrier.dst_queue_family_index,
         image: barrier.image,
@@ -505,22 +502,48 @@ pub fn get_image_memory_barrier<'a>(
         ..Default::default()
     };
 
-    for previous_access in barrier.previous_accesses {
-        let previous_info = get_access_info(*previous_access);
+    image_memory_barrier_from_accesses(
+        image_barrier,
+        barrier.previous_accesses.iter().copied(),
+        barrier.previous_layout,
+        barrier.next_accesses.iter().copied(),
+        barrier.next_layout,
+        barrier.discard_contents,
+    )
+}
+
+// Callers set only the resource, range and family indices; masks and layouts start at their defaults.
+pub(crate) fn image_memory_barrier_from_accesses<'a>(
+    mut image_barrier: vk::ImageMemoryBarrier<'a>,
+    previous_accesses: impl IntoIterator<Item = AccessType>,
+    previous_layout: ImageLayout,
+    next_accesses: impl IntoIterator<Item = AccessType>,
+    next_layout: ImageLayout,
+    discard_contents: bool,
+) -> (
+    vk::PipelineStageFlags,
+    vk::PipelineStageFlags,
+    vk::ImageMemoryBarrier<'a>,
+) {
+    let mut src_stages = vk::PipelineStageFlags::empty();
+    let mut dst_stages = vk::PipelineStageFlags::empty();
+
+    for previous_access in previous_accesses {
+        let previous_info = get_access_info(previous_access);
 
         src_stages |= previous_info.stage_mask;
 
         // Add appropriate availability operations - for writes only.
-        if is_write_access(*previous_access) {
+        if is_write_access(previous_access) {
             image_barrier.src_access_mask |= previous_info.access_mask;
         }
 
-        if barrier.discard_contents {
+        if discard_contents {
             image_barrier.old_layout = vk::ImageLayout::UNDEFINED;
         } else {
-            let layout = match barrier.previous_layout {
+            let layout = match previous_layout {
                 ImageLayout::General => {
-                    if *previous_access == AccessType::Present {
+                    if previous_access == AccessType::Present {
                         vk::ImageLayout::PRESENT_SRC_KHR
                     } else {
                         vk::ImageLayout::GENERAL
@@ -537,8 +560,8 @@ pub fn get_image_memory_barrier<'a>(
         }
     }
 
-    for next_access in barrier.next_accesses {
-        let next_info = get_access_info(*next_access);
+    for next_access in next_accesses {
+        let next_info = get_access_info(next_access);
 
         dst_stages |= next_info.stage_mask;
 
@@ -546,9 +569,9 @@ pub fn get_image_memory_barrier<'a>(
         // we get WAW and RAWs.
         image_barrier.dst_access_mask |= next_info.access_mask;
 
-        let layout = match barrier.next_layout {
+        let layout = match next_layout {
             ImageLayout::General => {
-                if *next_access == AccessType::Present {
+                if next_access == AccessType::Present {
                     vk::ImageLayout::PRESENT_SRC_KHR
                 } else {
                     vk::ImageLayout::GENERAL

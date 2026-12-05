@@ -49,8 +49,8 @@ use {
             query_pool::{QueryPool, QueryPoolInfo},
             render_pass::{RenderPass, RenderPassInfo},
             sync::{
-                AccessType, BufferBarrier, GlobalBarrier, ImageBarrier, ImageLayout,
-                get_buffer_memory_barrier, get_image_memory_barrier, get_memory_barrier,
+                AccessType, BufferBarrier, GlobalBarrier, ImageLayout, get_buffer_memory_barrier,
+                get_memory_barrier, image_memory_barrier_from_accesses,
             },
         },
         lazy_str,
@@ -71,7 +71,7 @@ use {
     std::{
         cell::RefCell,
         cmp::Reverse,
-        collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+        collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, hash_map::Entry},
         iter::repeat_n,
         mem::take,
         ops::Range,
@@ -554,88 +554,48 @@ impl CommandAccessIndex {
         binding_count: usize,
         resource_set_count: usize,
     ) {
-        self.cmds_by_node.clear();
-        self.cmds_by_node.resize_with(binding_count, Vec::new);
+        fn reset_rows<T>(rows: &mut Vec<Vec<T>>, len: usize) {
+            for row in rows.iter_mut().take(len) {
+                // Keep small buffers, but release larger ones that the previous graph barely used.
+                if row.capacity() > 4 && row.len() < row.capacity() / 2 {
+                    *row = Vec::new();
+                } else {
+                    row.clear();
+                }
+            }
 
-        self.cmds_by_resource_set.clear();
-        self.cmds_by_resource_set
-            .resize_with(resource_set_count, Vec::new);
-
-        self.accessed_nodes_by_cmd.clear();
-        self.accessed_nodes_by_cmd.resize_with(cmds.len(), Vec::new);
-
-        self.accessed_resource_sets_by_cmd.clear();
-        self.accessed_resource_sets_by_cmd
-            .resize_with(cmds.len(), Vec::new);
-
-        thread_local! {
-            static SEEN_RESOURCES: RefCell<(
-                FixedBitSet,
-                FixedBitSet,
-                FixedBitSet,
-                FixedBitSet,
-            )> = Default::default();
+            rows.resize_with(len, Vec::new);
         }
 
-        SEEN_RESOURCES.with_borrow_mut(
-            |(seen_nodes, seen_accesses, seen_resource_sets, seen_resource_set_accesses)| {
-                seen_nodes.clear();
-                seen_nodes.grow(binding_count);
+        reset_rows(&mut self.cmds_by_node, binding_count);
+        reset_rows(&mut self.cmds_by_resource_set, resource_set_count);
+        reset_rows(&mut self.accessed_nodes_by_cmd, cmds.len());
+        reset_rows(&mut self.accessed_resource_sets_by_cmd, cmds.len());
 
-                seen_accesses.clear();
-                seen_accesses.grow(binding_count);
+        // Commands are visited in index order, so a duplicate can only be at the tail.
+        for (cmd_idx, cmd) in cmds.iter().enumerate() {
+            let accessed_nodes = &mut self.accessed_nodes_by_cmd[cmd_idx];
+            let accessed_resource_sets = &mut self.accessed_resource_sets_by_cmd[cmd_idx];
 
-                seen_resource_sets.clear();
-                seen_resource_sets.grow(resource_set_count);
-
-                seen_resource_set_accesses.clear();
-                seen_resource_set_accesses.grow(resource_set_count);
-
-                for (cmd_idx, cmd) in cmds.iter().enumerate() {
-                    let accessed_nodes = &mut self.accessed_nodes_by_cmd[cmd_idx];
-
-                    for (node_idx, _) in cmd.execs.iter().flat_map(|exec| exec.accesses.iter()) {
-                        if !seen_nodes.put(node_idx) {
-                            self.cmds_by_node[node_idx].push(cmd_idx);
-                        }
-
-                        if !seen_accesses.put(node_idx) {
-                            accessed_nodes.push(node_idx);
-                        }
+            for exec in &cmd.execs {
+                for (node_idx, _) in exec.accesses.iter() {
+                    let users = &mut self.cmds_by_node[node_idx];
+                    if users.last() != Some(&cmd_idx) {
+                        users.push(cmd_idx);
+                        accessed_nodes.push(node_idx);
                     }
-
-                    let accessed_resource_sets = &mut self.accessed_resource_sets_by_cmd[cmd_idx];
-                    for access in cmd
-                        .execs
-                        .iter()
-                        .flat_map(|exec| &exec.resource_set_accesses)
-                    {
-                        let resource_set_idx = access.resource_set_idx;
-                        let index = resource_set_idx.as_usize();
-
-                        debug_assert!(index < resource_set_count);
-
-                        if !seen_resource_sets.put(index) {
-                            self.cmds_by_resource_set[index].push(cmd_idx);
-                        }
-
-                        if !seen_resource_set_accesses.put(index) {
-                            accessed_resource_sets.push(resource_set_idx);
-                        }
-                    }
-
-                    seen_nodes.clear();
-                    seen_nodes.grow(binding_count);
-                    seen_accesses.clear();
-                    seen_accesses.grow(binding_count);
-
-                    seen_resource_sets.clear();
-                    seen_resource_sets.grow(resource_set_count);
-                    seen_resource_set_accesses.clear();
-                    seen_resource_set_accesses.grow(resource_set_count);
                 }
-            },
-        );
+
+                for access in &exec.resource_set_accesses {
+                    let set_idx = access.resource_set_idx;
+                    let users = &mut self.cmds_by_resource_set[set_idx.as_usize()];
+                    if users.last() != Some(&cmd_idx) {
+                        users.push(cmd_idx);
+                        accessed_resource_sets.push(set_idx);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -661,7 +621,7 @@ impl<'a> CommandBufferDebugLabel<'a> {
 struct CommandRecordingResources {
     regular_descriptor_pool: Option<Lease<DescriptorPool>>,
     update_after_bind_descriptor_pool: Option<Lease<DescriptorPool>>,
-    descriptor_sets: Vec<Vec<RecordingDescriptorSet>>,
+    descriptor_sets: Vec<SmallVec<[RecordingDescriptorSet; 1]>>,
     exec_subpasses: Box<[u32]>,
     render_pass: Option<Lease<RenderPass>>,
 }
@@ -2278,7 +2238,7 @@ struct Schedule {
     successors: Vec<Vec<usize>>,
     predecessor_counts: Vec<usize>,
     remaining_predecessors: Vec<usize>,
-    ready: BTreeSet<(usize, Reverse<usize>)>,
+    ready_successors: BinaryHeap<(usize, Reverse<usize>)>,
     reordered: Vec<usize>,
     node_schedule: ScheduleScratch,
 }
@@ -2354,6 +2314,11 @@ impl Schedule {
             let mut compressed_resource_chains = false;
             while resource_idx < self.access_index.cmds_by_node.len() {
                 let resource_cmds = &self.access_index.cmds_by_node[resource_idx];
+                if resource_cmds.len() < 2 {
+                    resource_idx += 1;
+                    continue;
+                }
+
                 let mut run_end = resource_idx + 1;
                 while self.access_index.cmds_by_node.get(run_end) == Some(resource_cmds) {
                     run_end += 1;
@@ -2423,21 +2388,28 @@ impl Schedule {
                 .clone_from(&self.predecessor_counts);
         }
 
-        self.ready.clear();
+        self.ready_successors.clear();
 
-        for local_idx in self
-            .remaining_predecessors
+        // Initial roots all score zero. Every successor released below has a positive score,
+        // so take the next root in local order only after the ready successors are exhausted.
+        let mut roots = self
+            .predecessor_counts
             .iter()
             .enumerate()
-            .filter_map(|(idx, remaining)| (*remaining == 0).then_some(idx))
-        {
-            self.ready.insert((0, Reverse(local_idx)));
-        }
+            .filter_map(|(idx, &count)| (count == 0).then_some(idx));
 
         self.reordered.clear();
         self.reordered.reserve(cmd_count);
 
-        while let Some((_, Reverse(local_idx))) = self.ready.pop_last() {
+        // Keep the best successor outside the heap. A chain with a single ready successor
+        // never needs to push it and immediately pop it again.
+        let mut next_ready = None;
+        while let Some(local_idx) = next_ready
+            .take()
+            .map(|(_, Reverse(idx))| idx)
+            .or_else(|| roots.next())
+        {
+            next_ready = self.ready_successors.pop();
             self.reordered.push(self.cmds[local_idx]);
 
             for &successor_idx in &self.successors[local_idx] {
@@ -2447,11 +2419,21 @@ impl Schedule {
 
                 *remaining -= 1;
 
-                if *remaining == 0 {
-                    self.ready.insert((
-                        self.predecessor_counts[successor_idx],
-                        Reverse(successor_idx),
-                    ));
+                if *remaining != 0 {
+                    continue;
+                }
+
+                let mut candidate = (
+                    self.predecessor_counts[successor_idx],
+                    Reverse(successor_idx),
+                );
+                if let Some(best) = &mut next_ready {
+                    if candidate > *best {
+                        std::mem::swap(best, &mut candidate);
+                    }
+                    self.ready_successors.push(candidate);
+                } else {
+                    next_ready = Some(candidate);
                 }
             }
         }
@@ -4728,35 +4710,34 @@ impl Submission {
                     let (regular_descriptor_pool, update_after_bind_descriptor_pool) =
                         Self::lease_descriptor_pools(pool, pass)?;
                     let mut descriptor_sets = Vec::with_capacity(pass.execs.len());
-                    descriptor_sets.resize_with(pass.execs.len(), Vec::new);
-                    for (exec_idx, exec) in pass.execs.iter().enumerate() {
+                    for exec in &pass.execs {
                         let Some(pipeline) = exec.pipeline.as_ref() else {
+                            descriptor_sets.push(SmallVec::new());
                             continue;
                         };
 
-                        descriptor_sets[exec_idx] = pipeline
-                            .descriptor_info()
-                            .layouts
-                            .iter()
-                            .map(|(&set, descriptor_set_layout)| {
-                                if let Some(descriptor_set) = exec.descriptor_sets.get(&set) {
-                                    Ok(RecordingDescriptorSet::Supplied(descriptor_set.clone()))
+                        let layouts = &pipeline.descriptor_info().layouts;
+                        let mut sets = SmallVec::with_capacity(layouts.len());
+                        for (&set, layout) in layouts {
+                            let owner = if let Some(supplied) = exec.descriptor_sets.get(&set) {
+                                RecordingDescriptorSet::Supplied(supplied.clone())
+                            } else {
+                                let descriptor_pool = if layout.info().update_after_bind() {
+                                    update_after_bind_descriptor_pool.as_ref()
                                 } else {
-                                    let descriptor_pool =
-                                        if descriptor_set_layout.info().update_after_bind() {
-                                            update_after_bind_descriptor_pool.as_ref()
-                                        } else {
-                                            regular_descriptor_pool.as_ref()
-                                        }
-                                        .expect("missing automatic descriptor pool");
+                                    regular_descriptor_pool.as_ref()
+                                }
+                                .expect("missing automatic descriptor pool");
+                                RecordingDescriptorSet::Automatic(
                                     DescriptorPool::allocate_descriptor_set(
                                         descriptor_pool,
-                                        descriptor_set_layout,
-                                    )
-                                    .map(RecordingDescriptorSet::Automatic)
-                                }
-                            })
-                            .collect::<Result<_, _>>()?;
+                                        layout,
+                                    )?,
+                                )
+                            };
+                            sets.push(owner);
+                        }
+                        descriptor_sets.push(sets);
                     }
 
                     /*
@@ -5298,28 +5279,19 @@ impl Submission {
 
     fn prepare_timestamp_queries_for_commands(
         &mut self,
-        command_indices: &[usize],
-        include_final_timestamp_queries: bool,
-    ) {
+        command_end: usize,
+    ) -> Vec<TimestampQueryData> {
         let Some(timestamp_queries) = &mut self.graph.timestamp_queries else {
-            return;
+            return Vec::new();
         };
         let Some(query_pool_results) = &mut self.query_pool_results else {
-            return;
+            return Vec::new();
         };
 
         let cmds = &self.graph.cmds;
-        let command_count = cmds.len();
-        let mut scheduled_commands = FixedBitSet::with_capacity(command_count + 1);
-        for command_idx in command_indices.iter().copied() {
-            scheduled_commands.insert(command_idx);
-        }
-        if include_final_timestamp_queries {
-            scheduled_commands.insert(command_count);
-        }
-
+        let mut scheduled = Vec::new();
         for timestamp_query in timestamp_queries.iter_mut().flatten() {
-            if !scheduled_commands.contains(timestamp_query.command_idx) {
+            if timestamp_query.command_idx >= command_end {
                 continue;
             }
 
@@ -5338,7 +5310,11 @@ impl Submission {
                     timestamp_query: pool_query,
                 },
             );
+            scheduled.push(*timestamp_query);
         }
+        scheduled
+            .sort_unstable_by_key(|q| (q.command_idx, q.exec_idx, q.placement, q.query.index()));
+        scheduled
     }
 
     fn prepare_timestamp_query_results(
@@ -5492,12 +5468,13 @@ impl Submission {
         })
     }
 
-    fn record_cmd_indices(
+    fn record_cmd_prefix(
         &mut self,
         cmd_buf: &CommandBuffer,
-        cmd_indices: impl IntoIterator<Item = usize>,
+        command_count: usize,
         resource_set_synchronization: ResourceSetSynchronization,
         stream_values: Option<&crate::stream::StreamValues>,
+        mut scheduled_queries: &[TimestampQueryData],
     ) -> Result<(), DriverError> {
         #[cfg(feature = "checked")]
         let graph_id = self.graph.graph_id();
@@ -5508,8 +5485,9 @@ impl Submission {
             .query_pool_results
             .as_ref()
             .map(SubmittedTimestampQueries::query_pool);
-        for cmd_idx in cmd_indices {
-            let timestamp_queries = self.take_timestamp_queries_for_command(cmd_idx);
+        for cmd_idx in 0..command_count {
+            let timestamp_queries =
+                self.take_timestamp_queries_for_command(cmd_idx, &mut scheduled_queries);
             let cmd = &mut self.graph.cmds[cmd_idx];
 
             profiling::scope!("Cmd", cmd.name());
@@ -5519,7 +5497,7 @@ impl Submission {
             let _cmd_label = CommandBufferDebugLabel::begin(cmd_buf, cmd.name());
             let mut next_timestamp_query_idx = 0;
 
-            if let Some(timestamp_queries) = &timestamp_queries {
+            if let Some(timestamp_queries) = timestamp_queries {
                 next_timestamp_query_idx = Self::write_timestamp_queries(
                     cmd_buf,
                     query_pool,
@@ -5586,7 +5564,7 @@ impl Submission {
                 };
                 let render_pass_label = CommandBufferDebugLabel::begin(
                     cmd_buf,
-                    format!("{} / render pass", cmd.name()),
+                    lazy_str!("{} / render pass", cmd.name()),
                 );
 
                 Self::begin_render_pass(
@@ -5635,7 +5613,7 @@ impl Submission {
                         Self::next_subpass(cmd_buf);
                     }
 
-                    if let Some(timestamp_queries) = &timestamp_queries {
+                    if let Some(timestamp_queries) = timestamp_queries {
                         next_timestamp_query_idx = Self::write_timestamp_queries(
                             cmd_buf,
                             query_pool,
@@ -5781,7 +5759,7 @@ impl Submission {
                     ));
                 }
 
-                if let Some(timestamp_queries) = &timestamp_queries {
+                if let Some(timestamp_queries) = timestamp_queries {
                     next_timestamp_query_idx = Self::write_timestamp_queries(
                         cmd_buf,
                         query_pool,
@@ -5802,7 +5780,67 @@ impl Submission {
             drop(render_pass_label);
             drop(stream_label);
         }
+        // A complete selection can also have queries just past the last command.
+        if !scheduled_queries.is_empty() {
+            debug_assert!(
+                scheduled_queries
+                    .iter()
+                    .all(|q| q.command_idx == self.graph.cmds.len())
+            );
+            Self::write_timestamp_queries(
+                cmd_buf,
+                query_pool,
+                scheduled_queries,
+                TimestampQueryPlacement::BeforeExec,
+                0,
+                0,
+            );
+        }
         Ok(())
+    }
+
+    fn collect_local_image_barriers(
+        image: &Image,
+        declarations: &[SubresourceAccess],
+        barriers: &mut Vec<TrackedImageBarrier>,
+    ) {
+        let mut push = |next_access, previous_accesses, range| {
+            let barrier = TrackedImageBarrier {
+                next_access,
+                previous_accesses,
+                next_layout: TrackedImageBarrier::access_layout(next_access),
+                previous_layout: TrackedImageBarrier::access_set_layout(previous_accesses),
+                ownership_layouts: None,
+                discard_contents: TrackedImageBarrier::execution_discard_contents(
+                    previous_accesses,
+                ),
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: image.handle,
+                range,
+            };
+            if !TrackedImageBarrier::can_elide_sampled_read(barrier) {
+                barriers.push(barrier);
+            }
+        };
+
+        // Without an acquire, sampled scopes accumulate and every other access replaces them.
+        // One declaration needs no per-execution overlap tracking, even when the image is split.
+        if let [declaration] = declarations {
+            for (previous, range) in
+                image.swap_access(declaration.access, *declaration.subresource.expect_image())
+            {
+                push(declaration.access, previous, range);
+            }
+            return;
+        }
+
+        let accesses = declarations
+            .iter()
+            .map(|decl| (decl.access, *decl.subresource.expect_image(), true));
+        for (access, previous, range) in image.swap_accesses(accesses) {
+            push(access, previous, range);
+        }
     }
 
     #[profiling::function]
@@ -5833,7 +5871,7 @@ impl Submission {
             accel_struct_accesses: Vec<AccessType>,
             buffers: Vec<AccessBarrier<BufferBarrierTarget, AccessType>>,
             image_accesses: Vec<(AccessType, vk::ImageSubresourceRange, bool)>,
-            images: Vec<AccessBarrier<ImageBarrierTarget, ImageAccessSet>>,
+            image_barriers: Vec<TrackedImageBarrier>,
             next_accesses: Vec<AccessType>,
             micromap_accesses: Vec<AccessType>,
             next_micromap_accesses: Vec<AccessType>,
@@ -5858,7 +5896,7 @@ impl Submission {
             tls.accel_struct_accesses.clear();
             tls.buffers.clear();
             tls.image_accesses.clear();
-            tls.images.clear();
+            tls.image_barriers.clear();
             tls.next_accesses.clear();
             tls.micromap_accesses.clear();
             tls.next_micromap_accesses.clear();
@@ -5951,10 +5989,17 @@ impl Submission {
                         }
                     }
                     ResourceRef::Image(image) => {
-                        let transfers = pending_image_transfer_nodes
+                        let Some((_, transfers)) = pending_image_transfer_nodes
                             .as_ref()
                             .and_then(|pending| pending.get(node_idx))
-                            .map_or_else(Default::default, |(_, transfers)| transfers);
+                        else {
+                            Self::collect_local_image_barriers(
+                                image,
+                                node_accesses,
+                                &mut tls.image_barriers,
+                            );
+                            continue;
+                        };
                         let mut image_accesses = take(&mut tls.image_accesses);
                         image_accesses.clear();
 
@@ -5995,14 +6040,7 @@ impl Submission {
                                 },
                             };
 
-                            if pending_image_transfer_nodes
-                                .as_ref()
-                                .is_some_and(|pending| pending.contains(node_idx))
-                            {
-                                tls.pending_images.push(node_idx, barrier);
-                            } else {
-                                tls.images.push(barrier);
-                            }
+                            tls.pending_images.push(node_idx, barrier);
                         }
 
                         tls.image_accesses = image_accesses;
@@ -6083,33 +6121,6 @@ impl Submission {
                 }
             }
 
-            let mut image_barriers = Vec::new();
-            for AccessBarrier {
-                next_access,
-                prev_access,
-                resource,
-            } in tls.images.iter()
-            {
-                let ImageBarrierTarget { image, range, .. } = *resource;
-
-                let barrier = TrackedImageBarrier {
-                    next_access: *next_access,
-                    previous_accesses: *prev_access,
-                    next_layout: TrackedImageBarrier::access_layout(*next_access),
-                    previous_layout: TrackedImageBarrier::access_set_layout(*prev_access),
-                    ownership_layouts: None,
-                    discard_contents: TrackedImageBarrier::execution_discard_contents(*prev_access),
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image,
-                    range,
-                };
-
-                if !TrackedImageBarrier::can_elide_sampled_read(barrier) {
-                    image_barriers.push(barrier);
-                }
-            }
-
             if let Some(pending_image_transfer_nodes) = pending_image_transfer_nodes.as_ref() {
                 for (node_idx, _image, transfers) in pending_image_transfer_nodes.iter() {
                     for AccessBarrier {
@@ -6118,7 +6129,7 @@ impl Submission {
                         resource,
                     } in tls.pending_images.get(node_idx)
                     {
-                        image_barriers.extend(
+                        tls.image_barriers.extend(
                             TrackedImageBarrier::from_transfers(
                                 resource.image,
                                 *prev_access,
@@ -6140,7 +6151,7 @@ impl Submission {
                 global_barrier,
                 micromap_barrier,
                 &buffer_barriers,
-                &image_barriers,
+                &tls.image_barriers,
             );
 
             if let Some(pending) = pending_buffer_transfer_nodes.as_mut() {
@@ -6935,11 +6946,12 @@ impl Submission {
             );
         });
 
-        self.record_cmd_indices(
+        self.record_cmd_prefix(
             cmd_buf,
-            0..self.graph.cmds.len(),
+            self.graph.cmds.len(),
             ResourceSetSynchronization::DeferredToOuterBoundary,
             Some(values),
+            &[],
         )?;
 
         Ok(())
@@ -7209,6 +7221,9 @@ impl Submission {
         // Optimize the schedule; requesting the required resources it needs
         schedule.reorder_cmds(end_cmd_idx);
         self.merge_scheduled_cmds(&mut schedule.cmds);
+        // Merging packs the selected commands first, in recording order.
+        let scheduled_count = schedule.cmds.len();
+        debug_assert!(schedule.cmds.iter().copied().eq(0..scheduled_count));
         self.lease_scheduled_resources(pool, &schedule.cmds)?;
         self.track_pending_transfers(
             schedule,
@@ -7222,7 +7237,8 @@ impl Submission {
             .timestamp_queries
             .as_ref()
             .is_some_and(|timestamp_queries| timestamp_queries.iter().any(Option::is_some));
-        let include_final_timestamp_queries = schedule.cmds.len() == self.graph.cmds.len();
+        let include_final_timestamp_queries = scheduled_count == self.graph.cmds.len();
+        let mut scheduled_queries = Vec::new();
 
         if has_pending_timestamp_queries {
             if cmd_buf
@@ -7240,9 +7256,8 @@ impl Submission {
                     self.prepare_timestamp_query_results(cmd_buf)?;
                 }
 
-                self.prepare_timestamp_queries_for_commands(
-                    &schedule.cmds,
-                    include_final_timestamp_queries,
+                scheduled_queries = self.prepare_timestamp_queries_for_commands(
+                    scheduled_count + usize::from(include_final_timestamp_queries),
                 );
 
                 if !self.query_pool_reset {
@@ -7257,33 +7272,15 @@ impl Submission {
             }
         }
 
-        self.record_cmd_indices(
+        self.record_cmd_prefix(
             cmd_buf,
-            schedule.cmds.iter().copied(),
+            scheduled_count,
             ResourceSetSynchronization::Enabled,
             None,
+            &scheduled_queries,
         )?;
 
-        if include_final_timestamp_queries
-            && let Some(timestamp_queries) =
-                self.take_timestamp_queries_for_command(self.graph.cmds.len())
-        {
-            let query_pool = self
-                .query_pool_results
-                .as_ref()
-                .map(SubmittedTimestampQueries::query_pool);
-
-            Self::write_timestamp_queries(
-                cmd_buf,
-                query_pool,
-                &timestamp_queries,
-                TimestampQueryPlacement::BeforeExec,
-                0,
-                0,
-            );
-        }
-
-        self.remap_timestamp_queries_after_removing_scheduled(&schedule.cmds);
+        self.remap_timestamp_queries_after_removing_scheduled(scheduled_count);
 
         thread_local! {
             static PASSES: RefCell<Vec<CommandData>> = Default::default();
@@ -7293,7 +7290,6 @@ impl Submission {
             debug_assert!(passes.is_empty());
 
             // We have to keep the bindings and pipelines alive until the gpu is done
-            schedule.cmds.sort_unstable();
             while let Some(schedule_idx) = schedule.cmds.pop() {
                 debug_assert!(!self.graph.cmds.is_empty());
 
@@ -7372,28 +7368,24 @@ impl Submission {
         }
     }
 
-    fn remap_timestamp_queries_after_removing_scheduled(&mut self, schedule: &[usize]) {
-        let old_cmd_len = self.graph.cmds.len();
-        let mut scheduled = FixedBitSet::with_capacity(old_cmd_len);
-        for cmd_idx in schedule.iter().copied() {
-            scheduled.insert(cmd_idx);
+    fn remap_timestamp_queries_after_removing_scheduled(&mut self, scheduled_count: usize) {
+        let Some(queries) = &mut self.graph.timestamp_queries else {
+            return;
+        };
+        if scheduled_count == self.graph.cmds.len() {
+            // The final boundary was recorded too. Drop the allocation with the finished graph.
+            queries.clear();
+            return;
         }
 
-        let mut old_to_new_cmd_idx = vec![0; old_cmd_len + 1];
-        let mut new_cmd_idx = 0;
-        for (old_cmd_idx, new_idx) in old_to_new_cmd_idx.iter_mut().enumerate().take(old_cmd_len) {
-            *new_idx = new_cmd_idx;
-            if !scheduled.contains(old_cmd_idx) {
-                new_cmd_idx += 1;
-            }
+        let mut pending = false;
+        for query in queries.iter_mut().flatten() {
+            // The final graph boundary shifts by the same prefix as the surviving commands.
+            query.command_idx -= scheduled_count;
+            pending = true;
         }
-
-        old_to_new_cmd_idx[old_cmd_len] = new_cmd_idx;
-
-        if let Some(timestamp_queries) = &mut self.graph.timestamp_queries {
-            for query in timestamp_queries.iter_mut().flatten() {
-                query.command_idx = old_to_new_cmd_idx[query.command_idx];
-            }
+        if !pending {
+            self.graph.timestamp_queries = None;
         }
     }
 
@@ -7574,38 +7566,32 @@ impl Submission {
         }
     }
 
-    fn take_timestamp_queries_for_command(
+    fn take_timestamp_queries_for_command<'a>(
         &mut self,
         command_idx: usize,
-    ) -> Option<Box<[TimestampQueryData]>> {
-        let Some(graph_timestamp_queries) = &mut self.graph.timestamp_queries else {
+        scheduled: &mut &'a [TimestampQueryData],
+    ) -> Option<&'a [TimestampQueryData]> {
+        let count = scheduled
+            .iter()
+            .take_while(|q| q.command_idx == command_idx)
+            .count();
+        if count == 0 {
             return None;
-        };
-
-        let mut timestamp_queries = Vec::new();
-
-        for timestamp_query in graph_timestamp_queries {
-            if timestamp_query
-                .as_ref()
-                .is_some_and(|timestamp_query| timestamp_query.command_idx == command_idx)
-            {
-                timestamp_queries.push(
-                    timestamp_query
-                        .take()
-                        .expect("missing timestamp query after command match"),
-                );
-            }
         }
 
-        timestamp_queries.sort_unstable_by_key(|timestamp_query| {
-            (
-                timestamp_query.exec_idx,
-                timestamp_query.placement,
-                timestamp_query.query.index(),
-            )
-        });
-
-        (!timestamp_queries.is_empty()).then(|| timestamp_queries.into_boxed_slice())
+        let (current, remaining) = scheduled.split_at(count);
+        *scheduled = remaining;
+        // The graph keeps its original handle slots. Consume only this command: recording
+        // can fail before reaching another command whose pool queries were also prepared.
+        let slots = self
+            .graph
+            .timestamp_queries
+            .as_mut()
+            .expect("missing timestamp queries");
+        for query in current {
+            slots[query.query.index() as usize] = None;
+        }
+        Some(current)
     }
 
     fn timestamp_query_pool_query_count(
@@ -8898,36 +8884,25 @@ impl TrackedImageBarrier {
     ) {
         let ownership_layouts = barrier.ownership_layouts;
         let resolve_access = barrier.previous_accesses.depth_stencil_resolve_access();
-        let previous_accesses = barrier
-            .previous_accesses
-            .without_depth_stencil_resolve()
-            .iter()
-            .collect::<SmallVec<[AccessType; 10]>>();
         let next_accesses = [barrier.next_access];
-        let (mut src_stage_mask, mut dst_stage_mask, barrier) =
-            get_image_memory_barrier(&ImageBarrier {
-                previous_accesses: previous_accesses.as_slice(),
-                next_accesses: &next_accesses,
-                previous_layout: barrier.previous_layout,
-                next_layout: barrier.next_layout,
-                discard_contents: barrier.discard_contents,
-                src_queue_family_index: barrier.src_queue_family_index,
-                dst_queue_family_index: barrier.dst_queue_family_index,
-                image: barrier.image,
-                range: barrier.range,
-            });
-
-        let mut barrier = vk::ImageMemoryBarrier {
-            src_access_mask: barrier.src_access_mask,
-            dst_access_mask: barrier.dst_access_mask,
-            old_layout: barrier.old_layout,
-            new_layout: barrier.new_layout,
-            src_queue_family_index: barrier.src_queue_family_index,
-            dst_queue_family_index: barrier.dst_queue_family_index,
-            image: barrier.image,
-            subresource_range: barrier.subresource_range,
-            ..Default::default()
-        };
+        let (mut src_stage_mask, mut dst_stage_mask, mut barrier) =
+            image_memory_barrier_from_accesses(
+                vk::ImageMemoryBarrier {
+                    src_queue_family_index: barrier.src_queue_family_index,
+                    dst_queue_family_index: barrier.dst_queue_family_index,
+                    image: barrier.image,
+                    subresource_range: barrier.range,
+                    ..Default::default()
+                },
+                barrier
+                    .previous_accesses
+                    .without_depth_stencil_resolve()
+                    .iter(),
+                barrier.previous_layout,
+                next_accesses,
+                barrier.next_layout,
+                barrier.discard_contents,
+            );
 
         if let Some(resolve_access) = resolve_access {
             // Lower the extra scope separately: feeding a color access into vk-sync's image
@@ -12061,6 +12036,25 @@ mod test {
     }
 
     #[test]
+    fn command_access_index_keeps_first_use_order_after_node_aliasing() {
+        let read = AccessType::TransferRead;
+        let mut cmd = command_with_accesses(&[(0, read), (1, read), (2, read)]);
+        cmd.execs[0].accesses.freeze();
+        cmd.remap_nodes(&[2, 1, 2]);
+        cmd.execs
+            .append(&mut command_with_accesses(&[(1, read), (0, read)]).execs);
+        let mut index = CommandAccessIndex::default();
+
+        index.update_from_cmds(&[cmd], 3, 0);
+        assert_eq!(index.accessed_nodes_by_cmd, [vec![2, 1, 0]]);
+        assert_eq!(index.cmds_by_node, [vec![0], vec![0], vec![0]]);
+
+        index.update_from_cmds(&[command_with_accesses(&[(1, read)])], 3, 0);
+        assert_eq!(index.accessed_nodes_by_cmd, [vec![1]]);
+        assert_eq!(index.cmds_by_node, [vec![], vec![0], vec![]]);
+    }
+
+    #[test]
     fn command_access_index_dedupes_resource_sets_across_executions() {
         let cmds = [
             command_with_resource_set_accesses(&[&[0], &[0]]),
@@ -12654,7 +12648,7 @@ mod test {
         }
         let mut resources = vec![CommandRecordingResources {
             exec_subpasses: vec![0, 0, 1].into_boxed_slice(),
-            descriptor_sets: vec![Vec::new(), Vec::new(), Vec::new()],
+            descriptor_sets: vec![Default::default(), Default::default(), Default::default()],
             regular_descriptor_pool: None,
             update_after_bind_descriptor_pool: None,
             render_pass: None,
@@ -15981,6 +15975,22 @@ mod test {
     }
 
     #[test]
+    fn reorder_scheduled_cmds_compares_released_and_waiting_successors() {
+        let mut schedule = schedule_with_access_index(
+            &[0, 1, 2, 3, 4, 5],
+            &[&[0, 2, 3], &[0, 2, 4], &[0, 5], &[0, 5], &[2, 4]],
+            &[&[0, 1, 2, 3], &[], &[0, 1, 4], &[0], &[1, 4], &[2, 3]],
+        );
+        schedule.access_index.cmds_by_node.resize(24, Vec::new());
+
+        // Command 2 releases 3 (score 1) and 4 (score 2) while 5 (two identical chains)
+        // is waiting. Both 4 and 5 outrank 3, and all three outrank root 1.
+        schedule.reorder_cmds(6);
+
+        assert_eq!(schedule.cmds, [0, 2, 4, 5, 3, 1]);
+    }
+
+    #[test]
     fn reorder_scheduled_cmds_groups_duplicate_resource_chains() {
         let resource_count = 12;
         let mut schedule = Schedule {
@@ -16495,6 +16505,73 @@ mod test {
                     .intersects(vk::AccessFlags::SHADER_READ)
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device"]
+    fn local_execution_barriers_keep_readers_per_subresource() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let mut info = ImageInfo::image_2d_array(
+            2,
+            2,
+            2,
+            vk::Format::R8_UINT,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
+        );
+        info.mip_level_count = 2;
+        let image = Image::create(&device, info)?;
+        let collect = |declarations: &[SubresourceAccess]| {
+            let mut barriers = Vec::new();
+            Submission::collect_local_image_barriers(&image, declarations, &mut barriers);
+            barriers
+        };
+        let access = |access, range| SubresourceAccess {
+            access,
+            subresource: SubresourceRange::Image(range),
+        };
+        let whole = color_subresource_range(0..2, 0..2);
+        let last_cell = color_subresource_range(1..2, 1..2);
+        let remaining = vk::ImageSubresourceRange {
+            level_count: vk::REMAINING_MIP_LEVELS,
+            layer_count: vk::REMAINING_ARRAY_LAYERS,
+            ..last_cell
+        };
+        let write = AccessType::ComputeShaderWrite;
+        let compute = AccessType::ComputeShaderReadSampledImageOrUniformTexelBuffer;
+        let fragment = AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer;
+
+        let first = collect(&[access(write, whole)]);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].discard_contents);
+        let reads = collect(&[access(compute, remaining), access(fragment, remaining)]);
+        assert_eq!(reads.len(), 2);
+        assert!(
+            reads
+                .iter()
+                .all(|barrier| ImageOwnershipTransfer::ranges_equal(barrier.range, last_cell))
+        );
+        assert!(collect(&[access(compute, remaining)]).is_empty());
+
+        // A single whole-image declaration must still yield each distinct live source scope.
+        let write_back = collect(&[access(write, whole)]);
+        for layer in 0..2 {
+            for mip in 0..2 {
+                let cell = color_subresource_range(layer..layer + 1, mip..mip + 1);
+                let mut covering = write_back
+                    .iter()
+                    .filter(|barrier| super::image_subresource_range_contains(barrier.range, cell));
+                let barrier = covering.next().expect("missing barrier");
+                assert!(covering.next().is_none());
+                let expected = if layer == 1 && mip == 1 {
+                    ImageAccessSet::from_access(compute).after_access(fragment)
+                } else {
+                    ImageAccessSet::from_access(write)
+                };
+                assert_eq!(barrier.previous_accesses, expected);
+                assert!(!barrier.discard_contents);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -18128,6 +18205,131 @@ mod test {
             super::SubmittedTimestampQueries::timestamp_duration_since(20, 4, 64, 2.0),
             Duration::from_nanos(32),
         );
+    }
+
+    #[test]
+    fn timestamp_queries_follow_reordered_prefix_and_keep_unrecorded_slots() {
+        let mut graph = Graph::new();
+        for _ in 0..5 {
+            graph.write_timestamp();
+            graph.begin_cmd().record_cmd(|_| {}).end_cmd();
+        }
+        graph.write_timestamp();
+        let mut submission = graph.finalize();
+        let mut schedule = vec![3, 1];
+        submission.merge_scheduled_cmds(&mut schedule);
+        assert_eq!(schedule, [0, 1]);
+
+        let slots = submission.graph.timestamp_queries.as_ref().unwrap();
+        let prepared = [slots[3].unwrap(), slots[1].unwrap()];
+        let mut pending = prepared.as_slice();
+        assert_eq!(
+            submission
+                .take_timestamp_queries_for_command(0, &mut pending)
+                .unwrap()[0]
+                .query
+                .index(),
+            3
+        );
+        // If recording stops here, the next command must keep its query.
+        let slots = submission.graph.timestamp_queries.as_ref().unwrap();
+        assert!(slots[3].is_none() && slots[1].is_some());
+        assert_eq!(
+            submission
+                .take_timestamp_queries_for_command(1, &mut pending)
+                .unwrap()[0]
+                .query
+                .index(),
+            1
+        );
+        assert!(pending.is_empty());
+
+        submission.remap_timestamp_queries_after_removing_scheduled(schedule.len());
+        let remaining = submission.graph.timestamp_queries.as_ref().unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .flatten()
+                .map(|q| (q.query.index(), q.command_idx))
+                .collect::<Vec<_>>(),
+            [(0, 0), (2, 1), (4, 2), (5, 3)]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn timestamp_queries_cover_partial_merged_passes_and_final_boundary() -> Result<(), DriverError>
+    {
+        let device = TestDevice::new()?;
+        if !Submission::queue_family_supports_timestamp_queries(&device.physical.queue_families[0])
+        {
+            return Ok(());
+        }
+        let mut pool = HashPool::new(&device);
+        let pipeline = SubpassFixture::test_triangle_pipeline(&device)?;
+        let mut graph = Graph::new();
+        let target = graph.bind_resource(Image::create(
+            &device,
+            ImageInfo::image_2d(
+                4,
+                4,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ),
+        )?);
+        let mut queries = Vec::new();
+        for _ in 0..2 {
+            // The image selection skips this command, leaving holes between the selected handles.
+            queries.push(graph.write_timestamp());
+            graph.begin_cmd().record_cmd(|_| {}).end_cmd();
+            let mut draw = graph
+                .begin_cmd()
+                .bind_pipeline(&pipeline)
+                .color_attachment_image(0, target, LoadOp::CLEAR_BLACK_ALPHA_ZERO, StoreOp::Store);
+            queries.push(draw.write_timestamp());
+            draw.record_cmd_mut(|cmd| {
+                cmd.draw(3, 1, 0, 0);
+            });
+            queries.push(draw.write_timestamp());
+            queries.push(draw.write_timestamp());
+        }
+        // Reordering can put a late handle at the start of a merged command.
+        queries.push(graph.write_timestamp_at(1, 0, super::TimestampQueryPlacement::BeforeExec));
+        queries.push(graph.write_timestamp());
+        let mut cmd_buf = pool.resource(CommandBufferInfo::new(0))?;
+        cmd_buf.begin(&vk::CommandBufferBeginInfo::default())?;
+        let mut recording = graph.finalize().record(&mut pool, &mut cmd_buf, target)?;
+        let retained = &recording.submission.submit_retained;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].cmd.execs.len(), 2);
+        let slots = recording
+            .submission
+            .graph
+            .timestamp_queries
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            slots
+                .iter()
+                .flatten()
+                .map(|q| (q.query.index(), q.command_idx))
+                .collect::<Vec<_>>(),
+            [(0, 0), (4, 1), (9, 2)]
+        );
+
+        recording.record(RecordSelection::All)?;
+        recording.cmd_buf.end()?;
+        let mut fence = Fence::create(&device, false)?;
+        let mut recorded = recording.finish()?;
+        recorded.queue_submit(&mut fence, 0, QueueSubmitInfo::QUEUE_SUBMIT)?;
+        fence.wait()?;
+        for query in queries {
+            assert!(
+                fence.timestamps.duration(query).is_some(),
+                "missing query {query:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

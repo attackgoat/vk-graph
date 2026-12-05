@@ -5,7 +5,7 @@ use {
         DriverError, SharingMode, access_type_from_u8, access_type_into_u8, device::Device,
         format_aspect_mask, pipeline_stage_access_flags, sync::AccessType,
     },
-    ash::vk::{self, ImageCreateInfo},
+    ash::vk::{self, Handle as _, ImageCreateInfo},
     derive_builder::Builder,
     gpu_allocator::{
         MemoryLocation,
@@ -1374,6 +1374,8 @@ impl ExclusiveSharing {
 pub struct Image {
     access: Access,
     allocation: Option<Allocation>, // None when we don't own the image (Swapchain images)
+    // Non-owning shortcut into image_view_cache, published and invalidated under its lock.
+    default_image_view: AtomicU64,
     dense_access: Mutex<Option<DenseMap<ImageAccessSet>>>,
     dense_sharing: Mutex<Option<DenseMap<SharingMode>>>,
 
@@ -1514,6 +1516,7 @@ impl Image {
         Ok(Self {
             access,
             allocation: Some(allocation),
+            default_image_view: AtomicU64::new(0),
             dense_access: Mutex::new(None),
             dense_sharing: Mutex::new(None),
             device,
@@ -1545,6 +1548,7 @@ impl Image {
         Self {
             access,
             allocation: None,
+            default_image_view: AtomicU64::new(0),
             dense_access: Mutex::new(None),
             dense_sharing: Mutex::new(None),
             device,
@@ -1561,7 +1565,7 @@ impl Image {
         {
             profiling::scope!("views");
 
-            self.with_image_view_cache(|cache| cache.clear());
+            drop(self.take_image_view_cache());
         }
 
         unsafe {
@@ -2089,13 +2093,14 @@ impl Image {
     pub unsafe fn to_detached(&self) -> Self {
         debug_assert!(self.allocation.is_none());
 
-        let image_view_cache = self.with_image_view_cache(take);
+        let image_view_cache = self.take_image_view_cache();
 
         let Self { handle, info, .. } = *self;
 
         Self {
             access: Access::new(info, AccessType::Nothing),
             allocation: None,
+            default_image_view: AtomicU64::new(0),
             dense_access: Mutex::new(None),
             dense_sharing: Mutex::new(None),
             device: self.device.clone(),
@@ -2119,15 +2124,30 @@ impl Image {
     /// to the detached image, so callers must not retain handles across that unsafe operation.
     #[profiling::function]
     pub fn view(&self, info: ImageViewInfo) -> Result<vk::ImageView, DriverError> {
+        let is_default = ImageViewInfo::from_image_info(self.info).is_ok_and(|key| key == info);
+        if is_default {
+            let handle = self.default_image_view.load(Ordering::Acquire);
+            if handle != 0 {
+                return Ok(vk::ImageView::from_raw(handle));
+            }
+        }
+
         self.with_image_view_cache(|cache| {
-            Ok(match cache.entry(info) {
+            let handle = match cache.entry(info) {
                 Entry::Occupied(entry) => entry.get().image_view,
                 Entry::Vacant(entry) => {
                     entry
                         .insert(ImageView::create(&self.device, info, self.handle)?)
                         .image_view
                 }
-            })
+            };
+
+            if is_default {
+                self.default_image_view
+                    .store(handle.as_raw(), Ordering::Release);
+            }
+
+            Ok(handle)
         })
     }
 
@@ -2157,6 +2177,13 @@ impl Image {
         self.set_debug_name(name);
 
         self
+    }
+
+    fn take_image_view_cache(&self) -> HashMap<ImageViewInfo, ImageView> {
+        self.with_image_view_cache(|cache| {
+            self.default_image_view.store(0, Ordering::Release);
+            take(cache)
+        })
     }
 
     fn with_image_view_cache<R>(
@@ -6694,5 +6721,147 @@ mod test {
             ImageViewInfoBuilder::default().build(),
             ImageViewInfo::new(vk::Format::UNDEFINED, vk::ImageViewType::TYPE_2D)
         );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device"]
+    fn vulkan_image_view_cache_exact_keys_and_concurrent_creation() -> Result<(), DriverError> {
+        let device = crate::test_support::TestDevice::new()?;
+        let mut info = ImageInfo::image_2d_array(
+            8,
+            8,
+            4,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+        );
+        info.flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        info.mip_level_count = 3;
+        let image = Image::create(&device, info)?;
+        let full = info.into_image_view();
+        let slice = ImageViewInfo {
+            array_layer_count: 1,
+            mip_level_count: 1,
+            ..full
+        };
+
+        let barrier = std::sync::Barrier::new(4);
+        let handles = std::thread::scope(|scope| {
+            [full, slice, full, slice]
+                .map(|key| {
+                    let barrier = &barrier;
+                    let image = &image;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        image.view(key)
+                    })
+                })
+                .map(|thread| thread.join().unwrap())
+        });
+        let [full_a, slice_a, full_b, slice_b] = handles;
+        assert_eq!(full_a?, full_b?);
+        assert_eq!(slice_a?, slice_b?);
+
+        let keys = [
+            full,
+            slice,
+            ImageViewInfo {
+                base_mip_level: 1,
+                ..slice
+            },
+            ImageViewInfo {
+                base_array_layer: 1,
+                ..slice
+            },
+            ImageViewInfo {
+                view_type: vk::ImageViewType::TYPE_2D,
+                ..slice
+            },
+            ImageViewInfo {
+                format: vk::Format::R8G8B8A8_SRGB,
+                ..full
+            },
+            ImageViewInfo {
+                array_layer_count: vk::REMAINING_ARRAY_LAYERS,
+                ..full
+            },
+            ImageViewInfo {
+                mip_level_count: vk::REMAINING_MIP_LEVELS,
+                ..full
+            },
+        ];
+        for key in keys.into_iter().chain(keys.into_iter().rev()) {
+            let handle = image.view(key)?;
+            image.with_image_view_cache(|views| assert_eq!(views[&key].image_view, handle));
+        }
+        image.with_image_view_cache(|views| assert_eq!(views.len(), keys.len()));
+
+        let depth_stencil_format = [
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D32_SFLOAT_S8_UINT,
+        ]
+        .into_iter()
+        .find(|&format| {
+            device
+                .physical
+                .format_properties(format)
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        })
+        .expect("missing depth/stencil attachment format");
+        let depth = Image::create(
+            &device,
+            ImageInfo::image_2d(
+                8,
+                8,
+                depth_stencil_format,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            ),
+        )?;
+        let full = depth.info.into_image_view();
+        for aspect_mask in [
+            full.aspect_mask,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageAspectFlags::STENCIL,
+        ] {
+            let key = ImageViewInfo {
+                aspect_mask,
+                ..full
+            };
+            let handle = depth.view(key)?;
+            depth.with_image_view_cache(|views| assert_eq!(views[&key].image_view, handle));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device"]
+    fn vulkan_image_view_cache_detach_moves_owners() -> Result<(), DriverError> {
+        let device = crate::test_support::TestDevice::new()?;
+        let info = ImageInfo::image_2d(
+            8,
+            8,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+        );
+        let backing = Image::create(&device, info)?;
+        // The backing outlives both wrappers; neither owns its allocation.
+        let source = unsafe { Image::from_raw(&device, backing.handle, info) };
+        let full = info.into_image_view();
+        let remaining = ImageViewInfo::new(info.format, vk::ImageViewType::TYPE_2D);
+        let ids = [
+            source.view(full)?.as_raw(),
+            source.view(remaining)?.as_raw(),
+        ];
+
+        let detached = unsafe { source.to_detached() };
+        source.with_image_view_cache(|views| assert!(views.is_empty()));
+        assert_eq!(detached.view(full)?.as_raw(), ids[0]);
+        assert_eq!(detached.view(remaining)?.as_raw(), ids[1]);
+
+        let replacement = source.view(full)?;
+        source.with_image_view_cache(|views| assert_eq!(views[&full].image_view, replacement));
+        drop(detached);
+        assert_eq!(source.view(full)?, replacement);
+        Ok(())
     }
 }
