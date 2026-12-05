@@ -560,9 +560,29 @@ impl<'a> Command<'a> {
         #[cfg(feature = "checked")]
         let dst_size = self.graph.resources[dst.index()].expect_buffer_info().size;
 
-        for region in regions.iter() {
+        // Stream arguments are resolved at invocation, and distinct slots can refer to the
+        // same concrete buffer after stream insertion.
+        let merge_src_reads = regions.len() > 1 && {
+            self.graph.assert_node_owner(&src);
+            self.graph.assert_node_owner(&dst);
+
+            let src = self
+                .graph
+                .resources
+                .get(src.index())
+                .and_then(AnyResource::as_buffer);
+            let dst = self
+                .graph
+                .resources
+                .get(dst.index())
+                .and_then(AnyResource::as_buffer);
+            src.zip(dst)
+                .is_some_and(|(src, dst)| src.handle != dst.handle)
+        };
+
+        for group in buffer_copy_read_groups(&regions, merge_src_reads) {
             #[cfg(feature = "checked")]
-            {
+            for region in group {
                 assert!(
                     region.src_offset + region.size <= src_size,
                     "source range end ({}) exceeds source size ({src_size})",
@@ -573,18 +593,23 @@ impl<'a> Command<'a> {
                     "destination range end ({}) exceeds destination size ({dst_size})",
                     region.dst_offset + region.size
                 );
-            };
+            }
 
+            let first = &group[0];
+            let last = group.last().unwrap();
             self.set_subresource_access(
                 src,
-                region.src_offset..region.src_offset + region.size,
+                first.src_offset..last.src_offset + last.size,
                 AccessType::TransferRead,
             );
-            self.set_subresource_access(
-                dst,
-                region.dst_offset..region.dst_offset + region.size,
-                AccessType::TransferWrite,
-            );
+
+            for region in group {
+                self.set_subresource_access(
+                    dst,
+                    region.dst_offset..region.dst_offset + region.size,
+                    AccessType::TransferWrite,
+                );
+            }
         }
 
         self.record_stream_mut(move |cmd| {
@@ -1303,6 +1328,23 @@ impl From<Range<vk::DeviceSize>> for ViewInfo {
     }
 }
 
+fn buffer_copy_read_groups(
+    regions: &[vk::BufferCopy],
+    merge_src_reads: bool,
+) -> impl Iterator<Item = &[vk::BufferCopy]> {
+    regions.chunk_by(move |prev, next| {
+        // The tracker treats WHOLE_SIZE as a sentinel, so only join nonempty ranges with exact ends.
+        merge_src_reads
+            && prev.size != 0
+            && next.size != 0
+            && prev.src_offset.checked_add(prev.size) == Some(next.src_offset)
+            && next
+                .src_offset
+                .checked_add(next.size)
+                .is_some_and(|end| end != vk::WHOLE_SIZE)
+    })
+}
+
 fn buffer_image_copy_format(format: vk::Format, aspect: vk::ImageAspectFlags) -> vk::Format {
     match aspect {
         vk::ImageAspectFlags::DEPTH => match format {
@@ -1446,6 +1488,96 @@ mod test {
             stream::CommandStream,
         },
     };
+
+    #[test]
+    fn copy_buffer_groups_only_consecutive_adjacent_reads() {
+        let regions = [(8, 4), (12, 8), (20, 4), (32, 4), (28, 4), (30, 4), (34, 4)]
+            .map(|(offset, size)| vk::BufferCopy::default().src_offset(offset).size(size));
+
+        // The gap, reverse adjacency and overlap each end a group.
+        let group_sizes = buffer_copy_read_groups(&regions, true).map(|group| group.len());
+        assert!(group_sizes.eq([3, 1, 1, 2]));
+    }
+
+    #[test]
+    fn copy_buffer_does_not_group_empty_sentinel_or_overflowing_reads() {
+        let regions = [
+            (0, 4),
+            (4, 0),
+            (4, 4),
+            (vk::WHOLE_SIZE - 8, 4),
+            (vk::WHOLE_SIZE - 4, 4),
+            (vk::WHOLE_SIZE, 4),
+            (3, 4),
+        ]
+        .map(|(offset, size)| vk::BufferCopy::default().src_offset(offset).size(size));
+
+        let group_sizes = buffer_copy_read_groups(&regions, true).map(|group| group.len());
+        assert!(group_sizes.eq([1; 7]));
+    }
+
+    #[test]
+    fn copy_buffer_stream_arguments_keep_individual_accesses() {
+        CommandStream::finalize(|stream| {
+            let info = BufferInfo::device_mem(
+                32,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            );
+            let src = stream.arg(info);
+            let dst = stream.arg(info);
+            let regions = [
+                vk::BufferCopy::default()
+                    .src_offset(0)
+                    .dst_offset(24)
+                    .size(4),
+                vk::BufferCopy::default()
+                    .src_offset(4)
+                    .dst_offset(16)
+                    .size(4),
+            ];
+            stream
+                .graph
+                .begin_cmd()
+                .copy_buffer(src, dst, regions)
+                .copy_buffer(src, src, regions)
+                .end_cmd();
+
+            let accesses = |exec: &Execution| {
+                exec.accesses
+                    .iter()
+                    .flat_map(|(index, accesses)| {
+                        accesses.iter().map(move |access| {
+                            let SubresourceRange::Buffer(range) = access.subresource else {
+                                panic!("expected buffer copy range");
+                            };
+                            (index, access.access, Range::from(range))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let execs = &stream.graph.cmds[0].execs;
+            let read_a = (src.index(), AccessType::TransferRead, 0..4);
+            let read_b = (src.index(), AccessType::TransferRead, 4..8);
+            assert_eq!(
+                accesses(&execs[0]),
+                [
+                    read_a.clone(),
+                    read_b.clone(),
+                    (dst.index(), AccessType::TransferWrite, 24..28),
+                    (dst.index(), AccessType::TransferWrite, 16..20),
+                ]
+            );
+            assert_eq!(
+                accesses(&execs[1]),
+                [
+                    read_a,
+                    (src.index(), AccessType::TransferWrite, 24..28),
+                    read_b,
+                    (src.index(), AccessType::TransferWrite, 16..20),
+                ]
+            );
+        });
+    }
 
     fn assert_buffer_image_copy_accesses(
         info: ImageInfo,
