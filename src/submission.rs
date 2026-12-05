@@ -25,7 +25,7 @@ use {
     },
     crate::{
         StoreOp, TimestampQuery,
-        cmd::CommandRef,
+        cmd::{AttachmentIndex, CommandRef},
         driver::{
             AttachmentInfo, AttachmentRef, Descriptor, DescriptorInfo, DriverError,
             FramebufferAttachmentImageInfo, FramebufferInfo, RawDescriptorSet, SharingMode,
@@ -81,6 +81,10 @@ use {
     },
 };
 
+mod branch_hints;
+
+use self::branch_hints::BranchHints;
+
 #[cfg(feature = "checked")]
 use super::GraphId;
 
@@ -88,6 +92,8 @@ use super::GraphId;
 use std::hint::unreachable_unchecked;
 
 thread_local! {
+    static RENDER_PASS_MERGE_REJECTIONS: RefCell<BranchHints<(usize, usize), AttachmentIndex>> =
+        const { RefCell::new(BranchHints::empty()) };
     static SUBMIT: RefCell<SubmitScratch> = Default::default();
     static SUBPASS_DEPENDENCY: RefCell<SubpassDependencyScratch> = Default::default();
 }
@@ -2171,20 +2177,25 @@ struct RenderPassMergeAttachments {
 
 impl RenderPassMergeAttachments {
     // The caller ends the group if a candidate does not fit.
-    fn append(&mut self, cmd: &CommandData, multiview: bool, layers: Option<u32>) -> bool {
+    fn append(
+        &mut self,
+        cmd: &CommandData,
+        multiview: bool,
+        layers: Option<u32>,
+    ) -> Result<(), RenderPassMergeConflict> {
         for exec in &cmd.execs {
             if Submission::is_multiview(exec.view_mask) != multiview {
-                return false;
+                return Err(RenderPassMergeConflict::Other);
             }
 
-            for (idx, state) in exec.attachments.color_attachments() {
-                let idx = idx as usize;
+            for (slot, state) in exec.attachments.color_attachments() {
+                let idx = slot as usize;
                 if self.color.len() <= idx {
                     self.color.resize(idx + 1, None);
                 }
 
                 if !Self::assign(&mut self.color[idx], state.attachment, layers) {
-                    return false;
+                    return Err(RenderPassMergeConflict::ColorSlot(slot));
                 }
             }
 
@@ -2192,18 +2203,18 @@ impl RenderPassMergeAttachments {
                 if state.is_attachment
                     && !Self::assign(&mut self.depth_stencil, state.attachment, layers)
                 {
-                    return false;
+                    return Err(RenderPassMergeConflict::Other);
                 }
 
                 if let Some(resolve) = state.resolve
                     && !Self::assign(&mut self.depth_stencil_resolve, resolve.attachment, layers)
                 {
-                    return false;
+                    return Err(RenderPassMergeConflict::Other);
                 }
             }
         }
 
-        true
+        Ok(())
     }
 
     fn assign(slot: &mut Option<Attachment>, attachment: Attachment, layers: Option<u32>) -> bool {
@@ -2211,6 +2222,27 @@ impl RenderPassMergeAttachments {
         layers.is_none_or(|layers| layers == attachment.array_layer_count)
             && Submission::attachments_are_exact(*slot.get_or_insert(attachment), attachment)
     }
+
+    fn color_slot_conflicts(
+        first: &crate::Execution,
+        next: &crate::Execution,
+        slot: AttachmentIndex,
+    ) -> bool {
+        match (
+            first.attachments.color_attachment(slot),
+            next.attachments.color_attachment(slot),
+        ) {
+            (Some(first), Some(next)) => {
+                !Submission::attachments_are_exact(first.attachment, next.attachment)
+            }
+            _ => false,
+        }
+    }
+}
+
+enum RenderPassMergeConflict {
+    ColorSlot(AttachmentIndex),
+    Other,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2223,6 +2255,19 @@ enum RenderPassMergeImageLayout {
 enum ResourceSetSynchronization {
     DeferredToOuterBoundary,
     Enabled,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct NodeScheduleKey {
+    node_idx: usize,
+    cmd_count: usize,
+    node_count: usize,
+    resource_set_count: usize,
+}
+
+thread_local! {
+    static NODE_SCHEDULE_HINTS: RefCell<BranchHints<NodeScheduleKey, bool>> =
+        const { RefCell::new(BranchHints::empty()) };
 }
 
 #[derive(Default)]
@@ -2421,6 +2466,79 @@ impl Schedule {
         self.cmds.append(&mut self.reordered);
     }
 
+    fn schedule_node(&mut self, node_idx: usize) {
+        let cmd_count = self.access_index.accessed_nodes_by_cmd.len();
+        let Some(&last_target_cmd_idx) = self.access_index.cmds_by_node[node_idx].last() else {
+            self.cmds.clear();
+            return;
+        };
+
+        let dense_threshold = cmd_count - cmd_count / 4;
+        let target_end = last_target_cmd_idx + 1;
+        // A node cannot require commands after its last use. Skip prediction for small prefixes
+        // and those that cannot be dense.
+        if cmd_count < 8 || target_end < dense_threshold {
+            self.schedule_required_node_prefixes([(node_idx, cmd_count)]);
+            return;
+        }
+
+        let key = NodeScheduleKey {
+            node_idx,
+            cmd_count,
+            node_count: self.access_index.cmds_by_node.len(),
+            resource_set_count: self.access_index.cmds_by_resource_set.len(),
+        };
+        let hint = NODE_SCHEDULE_HINTS.with_borrow_mut(|hints| hints.find(key));
+
+        if hint.is_some_and(|(_, prefer_reverse)| prefer_reverse) {
+            self.schedule_node_backwards(node_idx, target_end);
+        } else {
+            self.schedule_required_node_prefixes([(node_idx, cmd_count)]);
+        }
+
+        let dense = self.cmds.len() >= dense_threshold;
+        // After a sparse result, require two dense results before trying reverse again. This
+        // avoids repeatedly scanning sparse prefixes when different streams share a key.
+        let prefer_reverse = dense && hint.is_none_or(|(was_dense, _)| was_dense);
+        if hint != Some((dense, prefer_reverse)) {
+            NODE_SCHEDULE_HINTS.with_borrow_mut(|hints| hints.remember(key, dense, prefer_reverse));
+        }
+    }
+
+    fn schedule_node_backwards(&mut self, node_idx: usize, end_cmd_idx: usize) {
+        let needed_nodes = &mut self.node_schedule.needed_nodes;
+        let node_count = self.access_index.cmds_by_node.len();
+        needed_nodes.grow(node_count);
+        needed_nodes.set_range(..node_count, false);
+        needed_nodes.insert(node_idx);
+
+        let needed_sets = &mut self.node_schedule.needed_resource_sets;
+        let resource_set_count = self.access_index.cmds_by_resource_set.len();
+        needed_sets.grow(resource_set_count);
+        needed_sets.set_range(..resource_set_count, false);
+
+        let nodes_by_cmd = &self.access_index.accessed_nodes_by_cmd[..end_cmd_idx];
+        let sets_by_cmd = &self.access_index.accessed_resource_sets_by_cmd[..end_cmd_idx];
+
+        self.cmds.clear();
+        // Every selected command requires all earlier users of each resource it accesses.
+        // In reverse order those users have yet to be visited.
+        for (cmd_idx, (nodes, sets)) in nodes_by_cmd.iter().zip(sets_by_cmd).enumerate().rev() {
+            if nodes.iter().any(|&idx| needed_nodes.contains(idx))
+                || sets.iter().any(|idx| needed_sets.contains(idx.as_usize()))
+            {
+                self.cmds.push(cmd_idx);
+                for &idx in nodes {
+                    needed_nodes.insert(idx);
+                }
+                for &idx in sets {
+                    needed_sets.insert(idx.as_usize());
+                }
+            }
+        }
+        self.cmds.reverse();
+    }
+
     fn schedule_dependency_cmds_before_target_access(
         target_node_idx: usize,
         first_target_cmd_idx: usize,
@@ -2524,6 +2642,8 @@ impl Schedule {
 struct ScheduleScratch {
     covered_resource_set_prefixes: Vec<usize>,
     covered_node_prefixes: Vec<usize>,
+    needed_nodes: FixedBitSet,
+    needed_resource_sets: FixedBitSet,
     pending_cmds: Vec<usize>,
     selected_cmds: FixedBitSet,
 }
@@ -4188,6 +4308,13 @@ impl Submission {
         matches!(load, LoadOp::Clear(_)) || store == StoreOp::Store || has_resolve
     }
 
+    fn descriptor_sets_cover_layouts<L, S>(
+        required: &BTreeMap<u32, L>,
+        supplied: &BTreeMap<u32, S>,
+    ) -> bool {
+        required.len() <= supplied.len() && required.keys().all(|set| supplied.contains_key(set))
+    }
+
     fn expect_attachment_image<'a>(
         bindings: &'a [AnyResource],
         attachment: &Attachment,
@@ -4385,6 +4512,56 @@ impl Submission {
     where
         P: SubmissionPool,
     {
+        thread_local! {
+            static DESCRIPTOR_POOL_HINTS: RefCell<BranchHints<(usize, usize, usize)>> =
+                const { RefCell::new(BranchHints::empty()) };
+        }
+
+        let all_layouts_supplied = || {
+            pass.execs.iter().all(|exec| {
+                exec.pipeline.as_ref().is_none_or(|pipeline| {
+                    Self::descriptor_sets_cover_layouts(
+                        &pipeline.descriptor_info().layouts,
+                        &exec.descriptor_sets,
+                    )
+                })
+            })
+        };
+
+        // Keep TLS out of short passes, where the coverage walk is small.
+        const MIN_HINTED_EXECS: usize = 4;
+        let hint = if pass.execs.len() < MIN_HINTED_EXECS {
+            if all_layouts_supplied() {
+                return Ok((None, None));
+            }
+            None
+        } else {
+            let first_exec = pass.expect_first_exec();
+            let required_count = first_exec
+                .pipeline
+                .as_ref()
+                .map_or(0, |pipeline| pipeline.descriptor_info().layouts.len());
+            let supplied_count = first_exec.descriptor_sets.len();
+            let last_exec = pass.expect_last_exec();
+
+            // A shortfall at either end already proves that the pass needs an automatic set.
+            if required_count > supplied_count
+                || last_exec.pipeline.as_ref().is_some_and(|pipeline| {
+                    pipeline.descriptor_info().layouts.len() > last_exec.descriptor_sets.len()
+                })
+            {
+                None
+            } else {
+                // A mixed pass may share this shape with one that needs no automatic sets.
+                let shape = (pass.execs.len(), required_count, supplied_count);
+                let previous = DESCRIPTOR_POOL_HINTS.with_borrow_mut(|hints| hints.find(shape));
+                if previous == Some(((), true)) && all_layouts_supplied() {
+                    return Ok((None, None));
+                }
+                Some((shape, previous))
+            }
+        };
+
         let mut regular_info = DescriptorPoolInfo::default();
         let mut update_after_bind_info = DescriptorPoolInfo {
             update_after_bind: true,
@@ -4484,6 +4661,14 @@ impl Submission {
         let update_after_bind_pool = (update_after_bind_info.max_sets != 0)
             .then(|| pool.descriptor_pool(update_after_bind_info))
             .transpose()?;
+
+        if let Some((shape, previous)) = hint {
+            let no_automatic_sets = regular_pool.is_none() && update_after_bind_pool.is_none();
+            if previous != Some(((), no_automatic_sets)) {
+                DESCRIPTOR_POOL_HINTS
+                    .with_borrow_mut(|hints| hints.remember(shape, (), no_automatic_sets));
+            }
+        }
 
         Ok((regular_pool, update_after_bind_pool))
     }
@@ -4670,14 +4855,53 @@ impl Submission {
         cmds: &[Option<CommandData>],
         resources: &[AnyResource],
     ) -> usize {
-        if upcoming.is_empty() {
+        if upcoming.is_empty() || Self::first_graphic_pipeline(first).is_none() {
             return 0;
         }
 
-        if Self::first_graphic_pipeline(first).is_none() {
+        let upcoming = upcoming.iter().map_while(|&cmd_idx| {
+            let cmd = cmds[cmd_idx].as_ref().expect("missing scheduled cmd");
+            let pipeline = Self::first_graphic_pipeline(cmd)?;
+
+            Some((cmd, !pipeline.inner.input_attachments.is_empty()))
+        });
+
+        Self::mergeable_graphics_command_count(first, upcoming, resources)
+    }
+
+    fn mergeable_graphics_command_count<'a>(
+        first: &CommandData,
+        upcoming: impl Iterator<Item = (&'a CommandData, bool)>,
+        resources: &[AnyResource],
+    ) -> usize {
+        let mut upcoming = upcoming.peekable();
+        let Some(&(next, _)) = upcoming.peek() else {
+            return 0;
+        };
+
+        let first_exec = first.expect_first_exec();
+        let next_exec = next.expect_first_exec();
+        let hint_key = (
+            first_exec.attachments.color.len(),
+            next_exec.attachments.color.len(),
+        );
+        let shared_color_slots = hint_key.0.min(hint_key.1);
+        let conflicting_slot = match shared_color_slots {
+            0 => None,
+            1 => Some(0),
+            _ => RENDER_PASS_MERGE_REJECTIONS
+                .with_borrow_mut(|hints| hints.find(hint_key))
+                .and_then(|(slot, prefer_fast)| prefer_fast.then_some(slot)),
+        };
+
+        // If the first command fits, it fixes the view of every occupied color slot.
+        // A different view at the same slot in the next execution must end the group.
+        if conflicting_slot.is_some_and(|slot| {
+            RenderPassMergeAttachments::color_slot_conflicts(first_exec, next_exec, slot)
+        }) {
             return 0;
         }
-        let first_exec = first.expect_first_exec();
+
         let multiview = Self::is_multiview(first_exec.view_mask);
         let layers = (!multiview).then(|| {
             first_exec
@@ -4696,7 +4920,7 @@ impl Submission {
         });
         let mut attachments = RenderPassMergeAttachments::default();
         let mut image_layouts = HashMap::new();
-        if !attachments.append(first, multiview, layers)
+        if attachments.append(first, multiview, layers).is_err()
             || !Self::extend_merge_image_layouts(first, resources, &mut image_layouts)
         {
             return 0;
@@ -4705,27 +4929,39 @@ impl Submission {
         let extent = Self::render_extent(resources, first);
         let has_color = !attachments.color.is_empty();
         let has_depth = attachments.depth_stencil.is_some();
-        upcoming
-            .iter()
-            .take_while(|&&cmd_idx| {
-                let other = cmds[cmd_idx].as_ref().expect("missing scheduled cmd");
-                let Some(pipeline) = Self::first_graphic_pipeline(other) else {
-                    return false;
-                };
-                let other_exec = other.expect_first_exec();
-                let shares_depth =
-                    has_depth && other_exec.attachments.depth_stencil_attachment().is_some();
-                let has_input = !pipeline.inner.input_attachments.is_empty();
-                if !(has_color || shares_depth || has_input)
-                    || Self::render_extent(resources, other) != extent
-                    || !attachments.append(other, multiview, layers)
-                {
-                    return false;
-                }
+        let mut count = 0;
+        for (other, has_input) in upcoming {
+            let other_exec = other.expect_first_exec();
+            let shares_depth =
+                has_depth && other_exec.attachments.depth_stencil_attachment().is_some();
+            if !(has_color || shares_depth || has_input)
+                || Self::render_extent(resources, other) != extent
+            {
+                break;
+            }
 
-                Self::extend_merge_image_layouts(other, resources, &mut image_layouts)
-            })
-            .count()
+            if let Err(conflict) = attachments.append(other, multiview, layers) {
+                // Only learn from the adjacent command, and only if the first executions
+                // themselves would reproduce the conflict.
+                if shared_color_slots > 1
+                    && count == 0
+                    && let RenderPassMergeConflict::ColorSlot(slot) = conflict
+                    && RenderPassMergeAttachments::color_slot_conflicts(first_exec, next_exec, slot)
+                {
+                    RENDER_PASS_MERGE_REJECTIONS
+                        .with_borrow_mut(|hints| hints.remember(hint_key, slot, true));
+                }
+                break;
+            }
+
+            if !Self::extend_merge_image_layouts(other, resources, &mut image_layouts) {
+                break;
+            }
+
+            count += 1;
+        }
+
+        count
     }
 
     // Merge contiguous scheduled graphics commands with compatible attachments. Scheduled command
@@ -5306,7 +5542,9 @@ impl Submission {
 
             trace!("recording cmd [{}: {}]", cmd_idx, cmd.name());
 
-            if !recorded_command.descriptor_sets.is_empty() {
+            if recorded_command.regular_descriptor_pool.is_some()
+                || recorded_command.update_after_bind_descriptor_pool.is_some()
+            {
                 Self::write_descriptor_sets(cmd_buf, &self.graph.resources, cmd, recorded_command)?;
             }
 
@@ -6634,7 +6872,6 @@ impl Submission {
 
         SCHEDULE.with_borrow_mut(|schedule| {
             schedule.access_index.update(&self.graph, end_cmd_idx);
-            schedule.cmds.clear();
 
             self.schedule_node_cmds(node_idx, end_cmd_idx, schedule);
             self.record_scheduled_cmds(pool, cmd_buf, schedule, end_cmd_idx, ownership)
@@ -7218,7 +7455,7 @@ impl Submission {
     #[profiling::function]
     fn schedule_node_cmds(&self, node_idx: usize, end_cmd_idx: usize, schedule: &mut Schedule) {
         trace!("scheduling node {node_idx}");
-        schedule.schedule_required_node_prefixes([(node_idx, end_cmd_idx)]);
+        schedule.schedule_node(node_idx);
 
         if log_enabled!(Debug) {
             if !schedule.cmds.is_empty() {
@@ -7235,8 +7472,9 @@ impl Submission {
             }
 
             if log_enabled!(Trace) {
+                let mut scheduled = schedule.cmds.iter().copied().peekable();
                 let unscheduled = (0..end_cmd_idx)
-                    .filter(|&cmd_idx| !schedule.node_schedule.selected_cmds.contains(cmd_idx))
+                    .filter(|cmd_idx| scheduled.next_if_eq(cmd_idx).is_none())
                     .collect::<Box<_>>();
 
                 if !unscheduled.is_empty() {
@@ -7526,6 +7764,12 @@ impl Submission {
                             .extend(unclaimed.iter().copied());
 
                         for access_range in unclaimed {
+                            // The ownership check covers the whole resource. Keep the claimed
+                            // ranges above for publication if this recording is submitted.
+                            if buffer.has_uniform_owner_in_family(queue_family_index) {
+                                continue;
+                            }
+
                             for (subresource, sharing) in
                                 buffer.sync_info_with_sharing_range(access_range)
                             {
@@ -7589,6 +7833,10 @@ impl Submission {
                         .extend(unclaimed.iter().copied());
 
                     for access_range in unclaimed {
+                        if image.has_uniform_owner_in_family(queue_family_index) {
+                            continue;
+                        }
+
                         for (subresource, sharing) in
                             image.sync_info_with_sharing_range(access_range)
                         {
@@ -8612,21 +8860,19 @@ impl TrackedImageBarrier {
     }
 
     fn can_elide_sampled_read(barrier: TrackedImageBarrier) -> bool {
-        if !barrier.previous_accesses.is_sampled_read()
-            || !ImageAccessSet::from_access(barrier.next_access).is_sampled_read()
-            || !barrier
+        // Every sampled stage uses SHADER_READ_ONLY_OPTIMAL in Optimal mode. General maps
+        // both sides to GENERAL. Layout mode equality is enough after checking the live scopes.
+        barrier.ownership_layouts.is_none()
+            && !barrier.discard_contents
+            && barrier.src_queue_family_index == barrier.dst_queue_family_index
+            && barrier
                 .previous_accesses
                 .contains_sampled_read(barrier.next_access)
-            || barrier.ownership_layouts.is_some()
-            || barrier.discard_contents
-        {
-            return false;
-        }
-
-        let (_, _, barrier) = TrackedImageBarrier::memory_barrier(barrier);
-
-        barrier.old_layout == barrier.new_layout
-            && barrier.src_queue_family_index == barrier.dst_queue_family_index
+            && barrier.previous_layout == barrier.next_layout
+            && matches!(
+                barrier.previous_layout,
+                ImageLayout::Optimal | ImageLayout::General
+            )
     }
 
     fn execution_discard_contents(prev_access: ImageAccessSet) -> bool {
@@ -9649,6 +9895,7 @@ mod test {
     use {
         ash::vk::{Handle, TaggedStructure as _},
         std::{
+            collections::BTreeMap,
             sync::{Arc, Mutex, OnceLock},
             time::{Duration, Instant},
         },
@@ -14134,6 +14381,33 @@ mod test {
     }
 
     #[test]
+    fn node_selection_backwards_matches_real_fixtures() {
+        let mut schedule = Schedule::default();
+        for name in ["graph-1783212230368.bin", "graph-1783212245365.bin"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("res/graph-fixture")
+                .join(name);
+            let graph = Graph::import_fixture(path)
+                .unwrap_or_else(|err| panic!("unable to read {name}: {err}"));
+            let cmd_count = graph.cmds.len();
+            schedule.access_index.update(&graph, cmd_count);
+
+            for end_cmd_idx in 0..=cmd_count {
+                for node_idx in 0..graph.resources.len() {
+                    schedule.schedule_required_node_prefixes([(node_idx, end_cmd_idx)]);
+                    let expected = schedule.cmds.clone();
+
+                    schedule.schedule_node_backwards(node_idx, end_cmd_idx);
+                    assert_eq!(
+                        schedule.cmds, expected,
+                        "{name}: node {node_idx}, end {end_cmd_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn node_selection_follows_transitive_resource_set_prefix() {
         let resource_set_idx = ResourceSetIndex::new(0);
         let access_index = CommandAccessIndex {
@@ -14159,6 +14433,81 @@ mod test {
         schedule.schedule_required_node_prefixes([(1, 3)]);
 
         assert_eq!(schedule.cmds, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn node_selection_hint_retrains_after_resource_set_ties_change() {
+        const CMD_COUNT: usize = 32;
+        const TARGET_CMD: usize = CMD_COUNT - 1;
+        const TARGET_NODE: usize = 3;
+
+        let make_commands = |join_nodes: [usize; 2], target_set| {
+            (0..CMD_COUNT)
+                .map(|cmd_idx| {
+                    let mut cmd = match cmd_idx {
+                        0 | 3 => command_with_accesses(&[(0, AccessType::TransferRead)]),
+                        1 | 2 => command_with_accesses(&[(cmd_idx, AccessType::TransferWrite)]),
+                        4 | 5 => command_with_accesses(&[(
+                            join_nodes[cmd_idx - 4],
+                            AccessType::TransferRead,
+                        )]),
+                        TARGET_CMD => {
+                            command_with_accesses(&[(TARGET_NODE, AccessType::TransferWrite)])
+                        }
+                        _ => command_with_accesses(&[]),
+                    };
+                    if cmd_idx >= 4 {
+                        let set_idx = if cmd_idx == TARGET_CMD { target_set } else { 0 };
+                        cmd.execs
+                            .append(&mut command_with_resource_set_accesses(&[&[set_idx]]).execs);
+                    }
+
+                    cmd
+                })
+                .collect::<Vec<_>>()
+        };
+        let key = super::NodeScheduleKey {
+            node_idx: TARGET_NODE,
+            cmd_count: CMD_COUNT,
+            node_count: 4,
+            resource_set_count: 2,
+        };
+
+        let mut schedule = Schedule::default();
+        for (join_nodes, target_set, reordered_start, prefer_reverse) in [
+            ([1, 2], 0, &[1, 4, 2][..], true),
+            ([2, 1], 0, &[1, 2, 4], true),
+            ([2, 1], 1, &[TARGET_CMD], false),
+            ([1, 2], 0, &[1, 4, 2], false),
+            ([1, 2], 0, &[1, 4, 2], true),
+            ([2, 1], 0, &[1, 2, 4], true),
+        ] {
+            let cmds = make_commands(join_nodes, target_set);
+            schedule
+                .access_index
+                .update_from_cmds(&cmds, key.node_count, key.resource_set_count);
+
+            schedule.schedule_required_node_prefixes([(TARGET_NODE, CMD_COUNT)]);
+            let expected = if target_set == 0 {
+                // Ordinary node 0 and resource set 0 are independent.
+                [1, 2].into_iter().chain(4..CMD_COUNT).collect::<Vec<_>>()
+            } else {
+                vec![TARGET_CMD]
+            };
+            assert_eq!(schedule.cmds, expected);
+            schedule.reorder_cmds(CMD_COUNT);
+            assert!(schedule.cmds.starts_with(reordered_start));
+            let expected_reordered = schedule.cmds.clone();
+
+            schedule.schedule_node(TARGET_NODE);
+            assert_eq!(schedule.cmds, expected);
+            schedule.reorder_cmds(CMD_COUNT);
+            assert_eq!(schedule.cmds, expected_reordered);
+            assert_eq!(
+                super::NODE_SCHEDULE_HINTS.with_borrow_mut(|hints| hints.find(key)),
+                Some((target_set == 0, prefer_reverse)),
+            );
+        }
     }
 
     #[test]
@@ -14530,29 +14879,144 @@ mod test {
     fn render_pass_merge_checks_slots_introduced_by_later_commands() {
         let first = SubpassFixture::color_attachment_exec(LoadOp::Load);
         let mut views = super::RenderPassMergeAttachments::default();
-        assert!(views.append(
-            &SubpassFixture::subpass_command(vec![first.clone()]),
-            false,
-            Some(1)
-        ));
+        assert!(
+            views
+                .append(
+                    &SubpassFixture::subpass_command(vec![first.clone()]),
+                    false,
+                    Some(1),
+                )
+                .is_ok()
+        );
 
         let mut second = first.clone();
         let mut late = second.attachments.color_attachment(0).copied().unwrap();
         late.attachment.target = 2;
         second.attachments.set_color_attachment(1, late);
-        assert!(views.append(
-            &SubpassFixture::subpass_command(vec![second]),
-            false,
-            Some(1)
-        ));
+        assert!(
+            views
+                .append(
+                    &SubpassFixture::subpass_command(vec![second]),
+                    false,
+                    Some(1),
+                )
+                .is_ok()
+        );
 
         let mut third = first;
         late.attachment.target = 3;
         third.attachments.set_color_attachment(1, late);
-        assert!(!views.append(
-            &SubpassFixture::subpass_command(vec![third]),
-            false,
-            Some(1)
+        assert!(matches!(
+            views.append(
+                &SubpassFixture::subpass_command(vec![third]),
+                false,
+                Some(1),
+            ),
+            Err(super::RenderPassMergeConflict::ColorSlot(1)),
+        ));
+    }
+
+    #[test]
+    fn render_pass_merge_rejection_rechecks_current_pair() {
+        let hints = &super::RENDER_PASS_MERGE_REJECTIONS;
+        hints.set(super::BranchHints::empty());
+
+        let info = ImageInfo::image_2d(
+            8,
+            8,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED,
+        )
+        .into_builder()
+        .array_layer_count(2)
+        .mip_level_count(2)
+        .build();
+        let resources = [AnyResource::ImageArg(info), AnyResource::ImageArg(info)];
+        let command = |layer, is_input: bool| {
+            let mut exec = SubpassFixture::color_attachment_exec(LoadOp::Load);
+            let state = exec.attachments.color[0].as_mut().unwrap();
+            state.attachment.base_array_layer = layer;
+            state.is_attachment = !is_input;
+            state.is_input = is_input;
+            let node = state.attachment.target;
+            exec.attachments.color.insert(0, None);
+            exec.accesses.push(
+                node,
+                SubresourceAccess {
+                    access: if is_input {
+                        AccessType::FragmentShaderReadColorInputAttachment
+                    } else {
+                        AccessType::ColorAttachmentWrite
+                    },
+                    subresource: SubresourceRange::Image(color_subresource_range(
+                        layer..layer + 1,
+                        0..1,
+                    )),
+                },
+            );
+            if is_input {
+                exec.accesses.push(
+                    node,
+                    SubresourceAccess {
+                        access: AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer,
+                        subresource: SubresourceRange::Image(color_subresource_range(
+                            layer..layer + 1,
+                            1..2,
+                        )),
+                    },
+                );
+            }
+            exec.accesses.freeze();
+
+            SubpassFixture::subpass_command(vec![exec])
+        };
+
+        let first = command(0, false);
+        let input = command(0, true);
+        let compatible = command(0, false);
+        let shifted = command(1, false);
+        let count = |upcoming: &[(&CommandData, bool)]| {
+            Submission::mergeable_graphics_command_count(
+                &first,
+                upcoming.iter().copied(),
+                &resources,
+            )
+        };
+        let group = [(&input, true), (&compatible, false), (&shifted, false)];
+
+        assert_eq!(count(&group), 2);
+        assert_eq!(hints.with_borrow_mut(|hints| hints.find((2, 2))), None);
+
+        assert_eq!(count(&[(&shifted, false), (&compatible, false)]), 0);
+        assert_eq!(
+            hints.with_borrow_mut(|hints| hints.find((2, 2))),
+            Some((1, true))
+        );
+        assert_eq!(count(&[(&shifted, false)]), 0);
+        assert_eq!(count(&group), 2);
+    }
+
+    #[test]
+    fn render_pass_merge_rejection_requires_two_views_and_compares_aspects() {
+        use super::RenderPassMergeAttachments;
+
+        let first = SubpassFixture::color_attachment_exec(LoadOp::Load);
+        let mut next = first.clone();
+        assert!(!RenderPassMergeAttachments::color_slot_conflicts(
+            &first, &next, 0,
+        ));
+
+        let state = next.attachments.color_attachment_mut(0).unwrap();
+        state.attachment.aspect_mask = vk::ImageAspectFlags::DEPTH;
+        assert!(RenderPassMergeAttachments::color_slot_conflicts(
+            &first, &next, 0,
+        ));
+
+        next.attachments.color[0] = None;
+        assert!(!RenderPassMergeAttachments::color_slot_conflicts(
+            &first, &next, 0,
         ));
     }
 
@@ -16085,56 +16549,104 @@ mod test {
 
     #[test]
     fn sampled_read_barrier_elision_requires_existing_reader_stage() {
+        use super::TrackedImageBarrier;
         use AccessType as A;
 
         let compute = A::ComputeShaderReadSampledImageOrUniformTexelBuffer;
         let ray_tracing = A::RayTracingShaderReadSampledImageOrUniformTexelBuffer;
         let broad = A::AnyShaderReadSampledImageOrUniformTexelBuffer;
+        let repeated = sampled_read_barrier(compute, compute);
 
-        for barrier in [
-            sampled_read_barrier(compute, compute),
-            sampled_read_barrier(broad, ray_tracing),
-        ] {
-            assert!(super::TrackedImageBarrier::can_elide_sampled_read(barrier));
+        for barrier in [repeated, repeated, sampled_read_barrier(broad, ray_tracing)] {
+            assert!(TrackedImageBarrier::can_elide_sampled_read(barrier));
         }
 
         for barrier in [
             sampled_read_barrier(compute, ray_tracing),
             sampled_read_barrier(ray_tracing, compute),
             sampled_read_barrier(compute, broad),
+            sampled_read_barrier(compute, A::ComputeShaderWrite),
+            sampled_read_barrier(A::ComputeShaderWrite, compute),
+            TrackedImageBarrier {
+                previous_accesses: repeated.previous_accesses.with_depth_stencil_resolve(true),
+                ..repeated
+            },
         ] {
-            assert!(!super::TrackedImageBarrier::can_elide_sampled_read(barrier));
+            assert!(
+                !TrackedImageBarrier::can_elide_sampled_read(barrier),
+                "{barrier:?}"
+            );
         }
 
         let mut accumulated = sampled_read_barrier(compute, ray_tracing);
         accumulated.previous_accesses = accumulated.previous_accesses.after_access(ray_tracing);
 
-        assert!(super::TrackedImageBarrier::can_elide_sampled_read(
-            accumulated
-        ));
+        assert!(TrackedImageBarrier::can_elide_sampled_read(accumulated));
+    }
 
-        assert!(!super::TrackedImageBarrier::can_elide_sampled_read(
-            sampled_read_barrier(compute, A::ComputeShaderWrite)
-        ));
+    #[test]
+    fn sampled_read_barrier_elision_checks_live_layout_and_ownership() {
+        use super::TrackedImageBarrier;
+        use sync::ImageLayout::{General, GeneralAndPresentation};
 
-        let mut layout_transition = sampled_read_barrier(compute, ray_tracing);
-        layout_transition.next_layout = sync::ImageLayout::General;
+        let compute = AccessType::ComputeShaderReadSampledImageOrUniformTexelBuffer;
+        let repeated = sampled_read_barrier(compute, compute);
+        assert!(TrackedImageBarrier::can_elide_sampled_read(repeated));
 
-        assert!(!super::TrackedImageBarrier::can_elide_sampled_read(
-            layout_transition
-        ));
+        let other_image = TrackedImageBarrier {
+            image: vk::Image::from_raw(42),
+            range: color_subresource_range(1..2, 2..3),
+            src_queue_family_index: 1,
+            dst_queue_family_index: 1,
+            ..repeated
+        };
+        assert!(TrackedImageBarrier::can_elide_sampled_read(other_image));
 
-        let mut ownership_transfer = sampled_read_barrier(compute, ray_tracing);
-        ownership_transfer.ownership_layouts = Some(super::ImageOwnershipLayouts {
-            old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        });
-        ownership_transfer.src_queue_family_index = 1;
-        ownership_transfer.dst_queue_family_index = 2;
+        for barrier in [
+            TrackedImageBarrier {
+                previous_layout: General,
+                ..repeated
+            },
+            TrackedImageBarrier {
+                next_layout: General,
+                ..repeated
+            },
+            TrackedImageBarrier {
+                previous_layout: GeneralAndPresentation,
+                next_layout: GeneralAndPresentation,
+                ..repeated
+            },
+            TrackedImageBarrier {
+                discard_contents: true,
+                ..repeated
+            },
+            TrackedImageBarrier {
+                ownership_layouts: Some(super::ImageOwnershipLayouts {
+                    old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                }),
+                ..repeated
+            },
+            TrackedImageBarrier {
+                dst_queue_family_index: 2,
+                ..repeated
+            },
+        ] {
+            for _ in 0..2 {
+                assert!(
+                    !TrackedImageBarrier::can_elide_sampled_read(barrier),
+                    "{barrier:?}"
+                );
+            }
+        }
 
-        assert!(!super::TrackedImageBarrier::can_elide_sampled_read(
-            ownership_transfer
-        ));
+        let general = TrackedImageBarrier {
+            previous_layout: General,
+            next_layout: General,
+            ..repeated
+        };
+        assert!(TrackedImageBarrier::can_elide_sampled_read(general));
+        assert!(TrackedImageBarrier::can_elide_sampled_read(repeated));
     }
 
     #[test]
@@ -17388,6 +17900,38 @@ mod test {
     }
 
     #[test]
+    fn descriptor_set_coverage_rejects_uncovered_index_with_equal_counts() {
+        let required = BTreeMap::from([(0, ()), (1, ()), (4, ())]);
+        let supplied = BTreeMap::from([(0, ()), (2, ()), (4, ())]);
+
+        assert!(!Submission::descriptor_sets_cover_layouts(
+            &required, &supplied
+        ));
+    }
+
+    #[test]
+    fn descriptor_set_coverage_handles_empty_fully_supplied_and_mixed() {
+        let empty = BTreeMap::<u32, ()>::new();
+        let required = BTreeMap::from([(0, ()), (1, ()), (2, ())]);
+        let supplied = BTreeMap::from([(0, ()), (1, ()), (2, ()), (3, ())]);
+        let mixed = BTreeMap::from([(1, ()), (2, ())]);
+
+        assert!(Submission::descriptor_sets_cover_layouts(&empty, &empty));
+        assert!(!Submission::descriptor_sets_cover_layouts(
+            &required, &empty
+        ));
+        assert!(Submission::descriptor_sets_cover_layouts(
+            &required, &required
+        ));
+        assert!(Submission::descriptor_sets_cover_layouts(
+            &required, &supplied
+        ));
+        assert!(!Submission::descriptor_sets_cover_layouts(
+            &required, &mixed
+        ));
+    }
+
+    #[test]
     #[ignore = "requires Vulkan device"]
     fn mixed_descriptor_sets_use_separate_pools() -> Result<(), DriverError> {
         let device = TestDevice::with_checks(DeviceChecks {
@@ -17535,20 +18079,28 @@ mod test {
         let mut graph = Graph::new();
         let buffer_a_node = graph.bind_resource(&buffer_a);
         let buffer_b_node = graph.bind_resource(&buffer_b);
-        graph
-            .begin_cmd()
-            .bind_pipeline(&compatible_pipeline)
-            .bind_descriptor_set(&descriptor_set_a)
-            .resource_access(buffer_a_node, AccessType::ComputeShaderWrite)
-            .shader_resource_access((1, 0), buffer_b_node, AccessType::ComputeShaderWrite)
-            .record_cmd(|cmd| {
+
+        // Record matching fully supplied passes to train and use the hint, then leave an
+        // automatic set in an interior execution of a pass with the same shape.
+        for supply_first_dispatch in [true, true, false] {
+            let mut cmd = graph.begin_cmd();
+            for _ in 0..2 {
+                cmd = cmd.record_cmd(|_| {});
+            }
+
+            let cmd = cmd
+                .bind_pipeline(&compatible_pipeline)
+                .bind_descriptor_set(&descriptor_set_a)
+                .resource_access(buffer_a_node, AccessType::ComputeShaderWrite);
+            let cmd = if supply_first_dispatch {
+                cmd.bind_descriptor_set(&descriptor_set_b)
+                    .resource_access(buffer_b_node, AccessType::ComputeShaderWrite)
+            } else {
+                cmd.shader_resource_access((1, 0), buffer_b_node, AccessType::ComputeShaderWrite)
+            };
+            cmd.record_cmd(|cmd| {
                 cmd.dispatch(1, 1, 1);
             })
-            .end_cmd();
-        graph
-            .begin_cmd()
-            .bind_pipeline(&compatible_pipeline)
-            .bind_descriptor_set(&descriptor_set_a)
             .bind_descriptor_set(&descriptor_set_b)
             .resource_access(buffer_a_node, AccessType::ComputeShaderWrite)
             .resource_access(buffer_b_node, AccessType::ComputeShaderWrite)
@@ -17556,6 +18108,7 @@ mod test {
                 cmd.dispatch(1, 1, 1);
             })
             .end_cmd();
+        }
 
         let mut fence = graph
             .finalize()
@@ -17878,6 +18431,174 @@ mod test {
         assert!(super::ImageOwnershipTransfer::ranges_equal(
             ranges[0], range_a
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device"]
+    fn track_pending_transfers_rechecks_uniform_ownership_and_publishes_touched_ranges()
+    -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let cmd_buf = CommandBuffer::create(&device, CommandBufferInfo::new(0))?;
+        let family = cmd_buf.info.queue_family_index;
+        // Queue indices here are tracker state only; the test does not submit work.
+        let same_owner = SharingMode::Exclusive(Some((family, 7)));
+        let published_owner = SharingMode::Exclusive(Some((family, 8)));
+        let foreign_owner = SharingMode::Exclusive(Some((family + 1, 3)));
+        let buffer = Arc::new(Buffer::create(
+            &device,
+            BufferInfo::device_mem(24, vk::BufferUsageFlags::TRANSFER_DST),
+        )?);
+        let image = Arc::new(Image::create(
+            &device,
+            ImageInfo::image_2d_array(
+                1,
+                1,
+                2,
+                vk::Format::D32_SFLOAT_S8_UINT,
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+            ),
+        )?);
+        let whole_buffer = (0..24).into();
+        let buffer_range = (8..16).into();
+        let whole_image = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            .layer_count(2)
+            .level_count(1);
+        let image_range = whole_image
+            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .base_array_layer(1)
+            .layer_count(1);
+        let schedule = Schedule {
+            cmds: vec![0],
+            ..Default::default()
+        };
+        let track = || {
+            let mut graph = Graph::new();
+            let buffer_node = graph.bind_resource(Arc::clone(&buffer));
+            let image_node = graph.bind_resource(Arc::clone(&image));
+            graph
+                .begin_cmd()
+                .subresource_access(buffer_node, buffer_range, AccessType::TransferWrite)
+                .subresource_access(image_node, image_range, AccessType::TransferWrite)
+                .record_cmd(|_| {})
+                .end_cmd();
+
+            let mut submission = graph.finalize();
+            let mut ownership = RecordingOwnership::default();
+            submission.track_pending_transfers(
+                &schedule,
+                family,
+                &mut ownership,
+                ResourceSetSynchronization::Enabled,
+            );
+            let buffer_idx = buffer_node.index();
+            let image_idx = image_node.index();
+            assert!(ownership.claim_buffer(buffer_idx, buffer_range).is_empty());
+            assert!(
+                ownership
+                    .claim_image(image_idx, image.info, image_range)
+                    .is_empty()
+            );
+            assert_eq!(
+                submission.exclusive_buffer_ranges[&buffer_idx],
+                [buffer_range]
+            );
+            let [range] = submission.exclusive_image_ranges[&image_idx].as_slice() else {
+                panic!("expected exactly one touched image range");
+            };
+            assert!(ImageOwnershipTransfer::ranges_equal(*range, image_range));
+
+            (submission, buffer_idx, image_idx)
+        };
+
+        buffer.set_sharing_ranges(same_owner, &[whole_buffer]);
+        image.set_sharing_ranges(same_owner, &[whole_image]);
+        assert!(buffer.has_uniform_owner_in_family(family));
+        assert!(image.has_uniform_owner_in_family(family));
+        image
+            .swap_access(AccessType::TransferRead, image_range)
+            .for_each(drop);
+        let (submission, _, _) = track();
+        assert!(submission.queue_ownership_release_groups.is_empty());
+        assert!(submission.pending_buffer_transfer_nodes.is_none());
+        assert!(submission.pending_image_transfer_nodes.is_none());
+
+        let mut state = RecordedSubmissionState {
+            submission,
+            _releases: Vec::new(),
+            executed: false,
+        };
+        RecordedSubmission::<CommandBuffer>::attach_locked(&mut state, &cmd_buf, 8);
+        for (range, expected) in [
+            (buffer_range, published_owner),
+            ((0..8).into(), same_owner),
+            ((16..24).into(), same_owner),
+        ] {
+            assert!(
+                buffer
+                    .sync_info_with_sharing_range(range)
+                    .all(|(_, sharing)| sharing == expected)
+            );
+        }
+        for (range, expected) in [
+            (image_range, published_owner),
+            (
+                image_range.aspect_mask(vk::ImageAspectFlags::STENCIL),
+                same_owner,
+            ),
+            (image_range.base_array_layer(0), same_owner),
+        ] {
+            assert!(
+                image
+                    .sync_info_with_sharing_range(range)
+                    .all(|(_, sharing)| sharing == expected)
+            );
+        }
+        assert!(!buffer.has_uniform_owner_in_family(family));
+        assert!(!image.has_uniform_owner_in_family(family));
+
+        buffer.set_sharing_ranges(foreign_owner, &[whole_buffer]);
+        image.set_sharing_ranges(foreign_owner, &[image_range]);
+        let (submission, buffer_idx, image_idx) = track();
+        let [release] = submission.queue_ownership_release_groups.as_slice() else {
+            panic!("expected exactly one source queue");
+        };
+        assert_eq!(
+            (release.src_queue_family_index, release.src_queue_index),
+            (family + 1, 3)
+        );
+        assert_eq!(release.buffers, [(buffer.handle, buffer_range)]);
+        assert_eq!(release.images.len(), 1);
+        assert!(ImageOwnershipTransfer::ranges_equal(
+            release.images[0].range,
+            image_range
+        ));
+        let (_, buffers) = pending_transfer_for_node(
+            submission.pending_buffer_transfer_nodes.as_ref().unwrap(),
+            buffer_idx,
+        )
+        .unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].range, buffer_range);
+        let (_, images) = pending_transfer_for_node(
+            submission.pending_image_transfer_nodes.as_ref().unwrap(),
+            image_idx,
+        )
+        .unwrap();
+        assert_eq!(images.len(), 1);
+        assert!(ImageOwnershipTransfer::ranges_equal(
+            images[0].range,
+            image_range
+        ));
+        assert_eq!(images[0].layouts.old, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        assert_eq!(images[0].layouts.new, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+
+        buffer.set_sharing_ranges(same_owner, &[whole_buffer]);
+        image.set_sharing_ranges(same_owner, &[whole_image]);
+        let (submission, _, _) = track();
+        assert!(submission.queue_ownership_release_groups.is_empty());
 
         Ok(())
     }
@@ -19687,6 +20408,86 @@ mod test {
         // The first triangle is culled; the second adds red to the green clear.
         let (pixels, _) = Buffer::mapped_slice(&output).as_chunks::<4>();
         assert_eq!(pixels, &[[255, 255, 0, 255]; 4]);
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan device and validation layers"]
+    fn branch_hints_preserve_partial_graph_recording() -> Result<(), DriverError> {
+        let device = TestDevice::new()?;
+        let mut pool = HashPool::new(&device);
+        let fixture = SubpassFixture::new(&device, &mut pool, 8)?;
+        let slots = [fixture.output(&device)?, fixture.output(&device)?];
+        let upload = Arc::new(Buffer::create(
+            &device,
+            BufferInfo::host_mem(4, vk::BufferUsageFlags::TRANSFER_DST),
+        )?);
+
+        for (frame, upload_is_dependency) in
+            [false, false, true, true, false].into_iter().enumerate()
+        {
+            let (target, output) = &slots[frame % slots.len()];
+            let mut graph = Graph::new();
+            let target = graph.bind_resource(target);
+            let output_node = graph.bind_resource(output);
+            let upload_node = graph.bind_resource(&upload);
+            let mut command = graph.begin_cmd();
+            let upload_execution = command.track_execution();
+            command
+                .fill_buffer(upload_node, 0..4, frame as u32)
+                .end_cmd();
+
+            let inputs = (0..8)
+                .map(|tile| {
+                    (
+                        graph.bind_resource(&fixture.uniforms[tile]).into(),
+                        graph.bind_resource(&fixture.textures[tile * 13 % 8]).into(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let (draws, timestamps) = fixture.draws(
+                &mut graph,
+                target.into(),
+                &inputs,
+                frame % 2 == 0,
+                None,
+                true,
+            );
+            graph.copy_image_to_buffer(target, output_node);
+            let mut readback = graph
+                .begin_cmd()
+                .resource_access(output_node, AccessType::HostRead);
+            if upload_is_dependency {
+                readback = readback.resource_access(upload_node, AccessType::HostRead);
+            }
+            readback.record_cmd(|_| {});
+
+            let mut cmd_buf = pool.resource(CommandBufferInfo::new(0))?;
+            cmd_buf.begin(&vk::CommandBufferBeginInfo::default())?;
+            let mut recording = graph
+                .finalize()
+                .record(&mut pool, &mut cmd_buf, output_node)?;
+            assert_eq!(recording.is_empty(), upload_is_dependency);
+            recording.record(RecordSelection::All)?;
+            assert!(recording.is_empty());
+            recording.cmd_buf.end()?;
+
+            let mut recorded = recording.finish()?;
+            let mut fence = Fence::create(&device, false)?;
+            recorded.queue_submit(&mut fence, 0, QueueSubmitInfo::QUEUE_SUBMIT)?;
+            fence.wait()?;
+            fixture.check(output, 0, 17);
+            assert_eq!(upload_execution.has_executed(), Ok(true));
+            for draw in draws {
+                assert_eq!(draw.has_executed(), Ok(true));
+            }
+            if device.physical.queue_families[0].timestamp_valid_bits != 0 {
+                for query in timestamps {
+                    assert!(fence.timestamps.duration(query).is_some());
+                }
+            }
+        }
 
         Ok(())
     }

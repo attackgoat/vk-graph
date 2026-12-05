@@ -581,6 +581,18 @@ impl Buffer {
         BufferSyncInfo { ranges }
     }
 
+    #[inline]
+    pub(crate) fn has_uniform_owner_in_family(&self, queue_family_index: u32) -> bool {
+        let Sharing::Exclusive(exclusive) = &self.sharing else {
+            return false;
+        };
+        let current = exclusive.uniform.load(Ordering::Acquire);
+
+        current != ExclusiveSharing::DENSE
+            && matches!(SharingMode::decode(current), SharingMode::Exclusive(Some((family, _)))
+                if family == queue_family_index)
+    }
+
     pub(crate) fn sync_info_with_sharing(
         &self,
     ) -> impl Iterator<Item = (BufferSubresourceSyncInfo, SharingMode)> + '_ {
