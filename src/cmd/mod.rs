@@ -230,7 +230,7 @@ impl<'a> Command<'a> {
     pub(super) fn new(graph: &'a mut Graph) -> Self {
         let cmd_idx = graph.cmds.len();
         graph.cmds.push(CommandData {
-            execs: vec![Default::default()], // We start off with a default execution!
+            execs: vec![Execution::default()],
             #[cfg(debug_assertions)]
             name: None,
             stream_scope_id: None,
@@ -330,20 +330,35 @@ impl<'a> Command<'a> {
         self.graph
     }
 
-    fn push_exec(&mut self, func: impl FnOnce(CommandRef) + Send + 'static) {
+    pub(crate) fn extend_subresource_accesses_index(
+        &mut self,
+        node_idx: NodeIndex,
+        accesses: &[SubresourceAccess],
+    ) {
+        debug_assert!(self.graph.resources.get(node_idx).is_some());
+        self.pending_exec()
+            .accesses
+            .extend(node_idx, accesses.iter().copied());
+    }
+
+    fn pending_exec(&mut self) -> &mut Execution {
         let cmd = self.cmd_mut();
-        let exec = {
-            let last_exec = cmd.expect_last_exec_mut();
-            last_exec.func = Some(CommandFunction::Once(Box::new(func)));
+        let last = cmd.expect_last_exec();
 
-            Execution {
-                descriptor_sets: last_exec.descriptor_sets.clone(),
-                pipeline: last_exec.pipeline.clone(),
+        // Most commands stop after one callback. Only the pipeline and supplied sets carry over.
+        if last.func.is_some() {
+            cmd.execs.push(Execution {
+                descriptor_sets: last.descriptor_sets.clone(),
+                pipeline: last.pipeline.clone(),
                 ..Default::default()
-            }
-        };
+            });
+        }
 
-        cmd.execs.push(exec);
+        cmd.expect_last_exec_mut()
+    }
+
+    fn push_exec(&mut self, func: impl FnOnce(CommandRef) + Send + 'static) {
+        self.pending_exec().func = Some(CommandFunction::Once(Box::new(func)));
         self.exec_idx += 1;
     }
 
@@ -352,8 +367,7 @@ impl<'a> Command<'a> {
         resource_set_idx: ResourceSetIndex,
         access_type: ResourceSetAccessType,
     ) {
-        self.cmd_mut()
-            .expect_last_exec_mut()
+        self.pending_exec()
             .push_resource_set_access(ResourceSetAccess {
                 resource_set_idx,
                 access_type,
@@ -364,19 +378,7 @@ impl<'a> Command<'a> {
         &mut self,
         func: impl for<'r> Fn(CommandRef<'r>) + Send + Sync + 'static,
     ) {
-        let cmd = self.cmd_mut();
-        let exec = {
-            let last_exec = cmd.expect_last_exec_mut();
-            last_exec.func = Some(CommandFunction::Reusable(Arc::new(func)));
-
-            Execution {
-                descriptor_sets: last_exec.descriptor_sets.clone(),
-                pipeline: last_exec.pipeline.clone(),
-                ..Default::default()
-            }
-        };
-
-        cmd.execs.push(exec);
+        self.pending_exec().func = Some(CommandFunction::Reusable(Arc::new(func)));
         self.exec_idx += 1;
     }
 
@@ -401,25 +403,13 @@ impl<'a> Command<'a> {
     ) {
         debug_assert!(self.graph.resources.get(node_idx).is_some());
 
-        self.cmd_mut().expect_last_exec_mut().accesses.push(
+        self.pending_exec().accesses.push(
             node_idx,
             SubresourceAccess {
                 access,
                 subresource,
             },
         );
-    }
-
-    pub(crate) fn extend_subresource_accesses_index(
-        &mut self,
-        node_idx: NodeIndex,
-        accesses: &[SubresourceAccess],
-    ) {
-        debug_assert!(self.graph.resources.get(node_idx).is_some());
-        self.cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .extend(node_idx, accesses.iter().copied());
     }
 
     /// Begin recording general-purpose work for this graph command.

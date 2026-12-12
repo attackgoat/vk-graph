@@ -33,14 +33,15 @@ macro_rules! pipeline {
                 type Command = PipelineCommand<'a, $pipeline>;
 
                 fn bind_cmd(self, mut cmd: Command<'a>) -> Self::Command {
-                    {
-                        let cmd = cmd.cmd_mut();
-                        if cmd.expect_last_exec().pipeline.is_some() {
-                            cmd.execs.push(Default::default());
-                        }
-
-                        cmd.expect_last_exec_mut().pipeline = Some(ExecutionPipeline::$variant(self));
+                    // An explicit bind starts with no supplied sets from the previous pipeline.
+                    let data = cmd.cmd_mut();
+                    if data.expect_last_exec().func.is_some() {
+                        data.execs.push(Default::default());
                     }
+
+                    let exec = data.expect_last_exec_mut();
+                    exec.descriptor_sets.clear();
+                    exec.pipeline = Some(ExecutionPipeline::$variant(self));
 
                     Self::Command {
                         __: PhantomData,
@@ -52,23 +53,9 @@ macro_rules! pipeline {
             impl<'a> Pipeline<'a> for &'a $pipeline {
                 type Command = PipelineCommand<'a, $pipeline>;
 
-                fn bind_cmd(self, mut cmd: Command<'a>) -> Self::Command {
-                    {
-                        let cmd = cmd.cmd_mut();
-                        if cmd.expect_last_exec().pipeline.is_some() {
-                            cmd.execs.push(Default::default());
-                        }
-
-                        cmd.expect_last_exec_mut().pipeline
-                            = Some(ExecutionPipeline::$variant(self.clone()));
-                    }
-
-                    Self::Command {
-                        __: PhantomData,
-                        cmd,
-                    }
+                fn bind_cmd(self, cmd: Command<'a>) -> Self::Command {
+                    self.clone().bind_cmd(cmd)
                 }
-
             }
 
             impl ExecutionPipeline {
@@ -168,7 +155,7 @@ impl<'c, T> PipelineCommand<'c, T> {
     /// Mutable-borrow form of [`Self::bind_descriptor_set`].
     pub fn set_descriptor_set(&mut self, descriptor_set: &DescriptorSet) -> &mut Self {
         let set = descriptor_set.info().set;
-        let exec = self.cmd.cmd_mut().expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
         let pipeline = exec.pipeline.as_ref().expect("missing command pipeline");
         let layout = pipeline
             .descriptor_info()
@@ -249,8 +236,7 @@ impl<'c, T> PipelineCommand<'c, T> {
         }
 
         self.cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
+            .pending_exec()
             .bindings
             .insert(binding, (node_idx, view_info));
 

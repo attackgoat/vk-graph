@@ -1651,7 +1651,6 @@ impl Graph {
                 exec.stream_graph_id.get_or_insert(stream.inner.graph_id);
             }
 
-            cmd.execs.push(Default::default());
             self.cmds.push(cmd);
         }
     }
@@ -2638,7 +2637,10 @@ mod test {
             stream
                 .begin_cmd()
                 .resource_access(resource_set, ImageAccessType::SampledRead)
-                .record_cmd(|_| {});
+                .record_cmd(|_| {})
+                .record_cmd(|_| {})
+                // An unfinished third execution must not add a dependency to the second.
+                .resource_access(resource_set, ImageAccessType::SampledRead);
         })
         .into_stream();
         let mut graph = Graph::new();
@@ -2647,7 +2649,10 @@ mod test {
 
         let submission = graph.finalize();
         let graph = submission.graph();
-        let accesses = &graph.cmds[0].execs[0].resource_set_accesses;
+        let execs = &graph.cmds[0].execs;
+        assert_eq!(execs.len(), 2);
+        assert!(execs[1].resource_set_accesses.is_empty());
+        let accesses = &execs[0].resource_set_accesses;
 
         assert_eq!(graph.resource_sets.len(), 2);
         assert_eq!(accesses.len(), 1);

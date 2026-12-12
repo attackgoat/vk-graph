@@ -1,5 +1,7 @@
 use {
-    criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main},
+    criterion::{
+        BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
+    },
     std::path::Path,
     vk_graph::{
         Graph,
@@ -7,7 +9,7 @@ use {
             AccelerationStructureAccessType, AccelerationStructureSet,
             AccelerationStructureSetMember, ImageAccessType, ImageSet, ImageSetMember,
         },
-        submission::bench::{ReorderBenchHarness, ReorderBenchSpec},
+        submission::bench::{ReorderBenchHarness, ReorderBenchSpec, ScheduleBenchHarness},
     },
 };
 
@@ -98,18 +100,33 @@ fn submission_reorder_bench(c: &mut Criterion) {
                 b.iter(|| black_box(harness.reorder_once()));
             },
         );
+
+        let submission = ScheduleBenchHarness::synthetic(spec);
+        let mut planner = ScheduleBenchHarness::default();
+        group.bench_function(
+            BenchmarkId::new(
+                "plan",
+                format!("{shape}_{}c_{}r", spec.cmd_count, spec.resource_count),
+            ),
+            |b| {
+                b.iter(|| {
+                    black_box(planner.plan(&submission, None));
+                })
+            },
+        );
     }
 
     for (fixture_name, file_name) in [
         ("real_game_49", "graph-1783212230368.bin"),
         ("real_game_114", "graph-1783212245365.bin"),
     ] {
-        let graph = Graph::import_fixture(
+        let fixture = Graph::read_fixture(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("res/graph-fixture")
                 .join(file_name),
         )
         .unwrap_or_else(|err| panic!("unable to import {file_name}: {err}"));
+        let graph = fixture.to_graph();
 
         for repeat_count in [1, 8, 32] {
             let mut harness = ReorderBenchHarness::from_graph(&graph, repeat_count);
@@ -121,6 +138,44 @@ fn submission_reorder_bench(c: &mut Criterion) {
                 |b, _| b.iter(|| black_box(harness.reorder_once())),
             );
         }
+
+        let submission = graph.finalize();
+        let mut harness = ScheduleBenchHarness::default();
+        group.throughput(Throughput::Elements(fixture.command_count() as u64));
+        // In both captures node 0 feeds presentation and node 32 selects a single command.
+        for (case, node) in [("all", None), ("output", Some(0)), ("sparse", Some(32))] {
+            group.bench_function(
+                BenchmarkId::new("plan", format!("{fixture_name}_{case}")),
+                |b| {
+                    b.iter(|| {
+                        black_box(harness.plan(&submission, node));
+                    });
+                },
+            );
+            group.bench_function(
+                BenchmarkId::new("plan_and_pack", format!("{fixture_name}_{case}")),
+                |b| {
+                    b.iter_batched_ref(
+                        || fixture.to_graph().finalize(),
+                        |submission| ScheduleBenchHarness::plan_and_pack(submission, node),
+                        BatchSize::PerIteration,
+                    );
+                },
+            );
+        }
+        group.bench_function(BenchmarkId::new("build_and_plan", fixture_name), |b| {
+            b.iter(|| {
+                let submission = fixture.to_graph().finalize();
+                black_box(harness.plan(&submission, None));
+            });
+        });
+        // Inline execution storage trades fewer allocations for larger moves during packing.
+        group.bench_function(BenchmarkId::new("build_plan_pack", fixture_name), |b| {
+            b.iter(|| {
+                let mut submission = fixture.to_graph().finalize();
+                black_box(ScheduleBenchHarness::plan_and_pack(&mut submission, None));
+            });
+        });
     }
 
     // Alternate the two read profiles while retaining one aggregate scheduling token.

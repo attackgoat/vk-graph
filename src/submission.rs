@@ -70,7 +70,6 @@ use {
     smallvec::SmallVec,
     std::{
         cell::RefCell,
-        cmp::Reverse,
         collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, hash_map::Entry},
         iter::repeat_n,
         mem::take,
@@ -512,90 +511,6 @@ impl BufferQueueOwnershipTransfer {
 
     fn ranges_intersect(lhs: BufferSubresourceRange, rhs: BufferSubresourceRange) -> bool {
         lhs.start < rhs.end && lhs.end > rhs.start
-    }
-}
-
-#[derive(Clone, Default)]
-struct CommandAccessIndex {
-    cmds_by_node: Vec<Vec<usize>>,
-    accessed_nodes_by_cmd: Vec<Vec<usize>>,
-    cmds_by_resource_set: Vec<Vec<usize>>,
-    accessed_resource_sets_by_cmd: Vec<Vec<ResourceSetIndex>>,
-}
-
-impl CommandAccessIndex {
-    #[profiling::function]
-    fn read_nodes_for_cmd(&self, cmd_idx: usize) -> impl ExactSizeIterator<Item = usize> + '_ {
-        self.accessed_nodes_by_cmd[cmd_idx].iter().copied()
-    }
-
-    fn read_resource_sets_for_cmd(
-        &self,
-        cmd_idx: usize,
-    ) -> impl ExactSizeIterator<Item = ResourceSetIndex> + '_ {
-        self.accessed_resource_sets_by_cmd
-            .get(cmd_idx)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .copied()
-    }
-
-    fn update(&mut self, graph: &Graph, end_cmd_idx: usize) {
-        let binding_count = graph.resources.len();
-        let resource_set_count = graph.resource_sets.len();
-        let cmds = &graph.cmds[0..end_cmd_idx];
-        self.update_from_cmds(cmds, binding_count, resource_set_count);
-    }
-
-    fn update_from_cmds(
-        &mut self,
-        cmds: &[CommandData],
-        binding_count: usize,
-        resource_set_count: usize,
-    ) {
-        fn reset_rows<T>(rows: &mut Vec<Vec<T>>, len: usize) {
-            for row in rows.iter_mut().take(len) {
-                // Keep small buffers, but release larger ones that the previous graph barely used.
-                if row.capacity() > 4 && row.len() < row.capacity() / 2 {
-                    *row = Vec::new();
-                } else {
-                    row.clear();
-                }
-            }
-
-            rows.resize_with(len, Vec::new);
-        }
-
-        reset_rows(&mut self.cmds_by_node, binding_count);
-        reset_rows(&mut self.cmds_by_resource_set, resource_set_count);
-        reset_rows(&mut self.accessed_nodes_by_cmd, cmds.len());
-        reset_rows(&mut self.accessed_resource_sets_by_cmd, cmds.len());
-
-        // Commands are visited in index order, so a duplicate can only be at the tail.
-        for (cmd_idx, cmd) in cmds.iter().enumerate() {
-            let accessed_nodes = &mut self.accessed_nodes_by_cmd[cmd_idx];
-            let accessed_resource_sets = &mut self.accessed_resource_sets_by_cmd[cmd_idx];
-
-            for exec in &cmd.execs {
-                for (node_idx, _) in exec.accesses.iter() {
-                    let users = &mut self.cmds_by_node[node_idx];
-                    if users.last() != Some(&cmd_idx) {
-                        users.push(cmd_idx);
-                        accessed_nodes.push(node_idx);
-                    }
-                }
-
-                for access in &exec.resource_set_accesses {
-                    let set_idx = access.resource_set_idx;
-                    let users = &mut self.cmds_by_resource_set[set_idx.as_usize()];
-                    if users.last() != Some(&cmd_idx) {
-                        users.push(cmd_idx);
-                        accessed_resource_sets.push(set_idx);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1103,6 +1018,14 @@ impl<T> Default for NodeIndexedScratchEntry<T> {
             values: Default::default(),
         }
     }
+}
+
+struct PendingCommand {
+    cmd_idx: usize,
+    last_predecessor: usize,
+    remaining: usize,
+    score: usize,
+    successors: Range<usize>,
 }
 
 #[derive(Debug)]
@@ -2217,216 +2140,114 @@ enum ResourceSetSynchronization {
     Enabled,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct NodeScheduleKey {
-    node_idx: usize,
-    cmd_count: usize,
-    node_count: usize,
-    resource_set_count: usize,
-}
-
-thread_local! {
-    static NODE_SCHEDULE_HINTS: RefCell<BranchHints<NodeScheduleKey, bool>> =
-        const { RefCell::new(BranchHints::empty()) };
-}
-
 #[derive(Default)]
 struct Schedule {
-    access_index: CommandAccessIndex,
     cmds: Vec<usize>,
-    local_of_global: Vec<usize>,
-    successors: Vec<Vec<usize>>,
-    predecessor_counts: Vec<usize>,
-    remaining_predecessors: Vec<usize>,
-    ready_successors: BinaryHeap<(usize, Reverse<usize>)>,
-    reordered: Vec<usize>,
-    node_schedule: ScheduleScratch,
+    next_node_user: Vec<usize>,
+    next_set_user: Vec<usize>,
+    pending: Vec<PendingCommand>,
+    ready_successors: BinaryHeap<(usize, usize)>,
+    successors: Vec<usize>,
 }
 
 impl Schedule {
-    #[inline(always)]
-    fn add_resource_chain(
-        resource_cmds: &[usize],
-        chain_count: usize,
-        local_of_global: &[usize],
-        successors: &mut [Vec<usize>],
-        predecessor_counts: &mut [usize],
-        omitted_predecessor_counts: &mut [usize],
-    ) {
-        let mut previous = Option::<usize>::None;
-
-        for &cmd_idx in resource_cmds {
-            let Some(&local_idx) = local_of_global.get(cmd_idx) else {
-                continue;
-            };
-
-            if local_idx == usize::MAX {
-                continue;
-            }
-
-            if let Some(previous_idx) = previous {
-                successors[previous_idx].push(local_idx);
-                predecessor_counts[local_idx] += chain_count;
-                if chain_count > 1 {
-                    omitted_predecessor_counts[local_idx] += chain_count - 1;
-                }
-            }
-
-            previous = Some(local_idx);
-        }
-    }
+    // A target selects its first predecessor but isn't itself a command in the schedule.
+    const TARGET: usize = usize::MAX - 1;
+    const UNUSED: usize = usize::MAX;
 
     #[profiling::function]
-    fn reorder_cmds(&mut self, end_cmd_idx: usize) {
-        if self.cmds.len() < 3 {
+    fn plan(&mut self, graph: &Graph, selection: ScheduleSelection) {
+        if matches!(selection, ScheduleSelection::All)
+            && self.try_original_order(
+                graph.cmds.len(),
+                graph.cmds.iter().map(|cmd| cmd.nodes().next()),
+                graph
+                    .cmds
+                    .iter()
+                    .map(|cmd| cmd.resource_set_indices().next()),
+            )
+        {
             return;
         }
 
-        let cmd_count = self.cmds.len();
+        self.reset(graph.resources.len(), graph.resource_sets.len());
+        self.select(&graph.cmds, selection);
+        self.reorder_cmds();
+    }
 
-        self.local_of_global.resize(end_cmd_idx, usize::MAX);
-        self.local_of_global.fill(usize::MAX);
+    #[inline]
+    fn push_cmd(
+        &mut self,
+        cmd_idx: usize,
+        nodes: impl Iterator<Item = NodeIndex>,
+        sets: impl Iterator<Item = ResourceSetIndex>,
+    ) {
+        let start = self.successors.len();
+        let local_idx = self.pending.len();
+        let mut link = |next: &mut usize| {
+            let successor = std::mem::replace(next, local_idx);
+            // Only later commands have a slot. This also skips repeated declarations in
+            // this command, including aliases and multiple executions using the same set.
+            let Some(cmd) = self.pending.get_mut(successor) else {
+                return;
+            };
 
-        for (local_idx, &cmd_idx) in self.cmds.iter().enumerate() {
-            self.local_of_global[cmd_idx] = local_idx;
+            // Score every shared resource, but release the successor only once per pair.
+            cmd.score += 1;
+            if cmd.last_predecessor != local_idx {
+                cmd.last_predecessor = local_idx;
+                cmd.remaining += 1;
+                self.successors.push(successor);
+            }
+        };
+        for node in nodes {
+            link(&mut self.next_node_user[node]);
         }
 
-        for successors in &mut self.successors {
-            successors.clear();
-        }
-        self.successors.resize_with(cmd_count, Vec::new);
-        self.predecessor_counts.resize(cmd_count, 0);
-        self.predecessor_counts.fill(0);
-        self.remaining_predecessors.resize(cmd_count, 0);
-
-        // A successful prior reorder consumes every stored incoming edge.
-        debug_assert!(self.remaining_predecessors.iter().all(|&count| count == 0));
-
-        // Consecutive selected users of each resource form a dependency chain. This preserves the
-        // original relative order for every shared-resource pair while still allowing unrelated
-        // command chains to be grouped for locality.
-        // Comparing whole use chains only pays off for resource-heavy schedules such as bindless
-        // arrays. Sparse schedules retain the original construction path.
-        let group_resource_chains =
-            self.access_index.cmds_by_node.len() >= cmd_count.saturating_mul(4);
-        if group_resource_chains {
-            let mut resource_idx = 0;
-            let mut compressed_resource_chains = false;
-            while resource_idx < self.access_index.cmds_by_node.len() {
-                let resource_cmds = &self.access_index.cmds_by_node[resource_idx];
-                if resource_cmds.len() < 2 {
-                    resource_idx += 1;
-                    continue;
-                }
-
-                let mut run_end = resource_idx + 1;
-                while self.access_index.cmds_by_node.get(run_end) == Some(resource_cmds) {
-                    run_end += 1;
-                }
-                let chain_count = run_end - resource_idx;
-                compressed_resource_chains |= chain_count > 1;
-
-                Schedule::add_resource_chain(
-                    resource_cmds,
-                    chain_count,
-                    &self.local_of_global,
-                    &mut self.successors,
-                    &mut self.predecessor_counts,
-                    &mut self.remaining_predecessors,
-                );
-                resource_idx = run_end;
+        if !self.next_set_user.is_empty() {
+            for set in sets {
+                link(&mut self.next_set_user[set.as_usize()]);
             }
-
-            for resource_set_cmds in &self.access_index.cmds_by_resource_set {
-                Schedule::add_resource_chain(
-                    resource_set_cmds,
-                    1,
-                    &self.local_of_global,
-                    &mut self.successors,
-                    &mut self.predecessor_counts,
-                    &mut self.remaining_predecessors,
-                );
-            }
-
-            if compressed_resource_chains {
-                for (remaining, &predecessor_count) in self
-                    .remaining_predecessors
-                    .iter_mut()
-                    .zip(&self.predecessor_counts)
-                {
-                    debug_assert!(*remaining <= predecessor_count);
-                    *remaining = predecessor_count - *remaining;
-                }
-            } else {
-                self.remaining_predecessors
-                    .clone_from(&self.predecessor_counts);
-            }
-        } else {
-            for resource_cmds in &self.access_index.cmds_by_node {
-                Schedule::add_resource_chain(
-                    resource_cmds,
-                    1,
-                    &self.local_of_global,
-                    &mut self.successors,
-                    &mut self.predecessor_counts,
-                    &mut self.remaining_predecessors,
-                );
-            }
-
-            for resource_set_cmds in &self.access_index.cmds_by_resource_set {
-                Schedule::add_resource_chain(
-                    resource_set_cmds,
-                    1,
-                    &self.local_of_global,
-                    &mut self.successors,
-                    &mut self.predecessor_counts,
-                    &mut self.remaining_predecessors,
-                );
-            }
-
-            self.remaining_predecessors
-                .clone_from(&self.predecessor_counts);
         }
 
+        self.pending.push(PendingCommand {
+            cmd_idx,
+            successors: start..self.successors.len(),
+            last_predecessor: Self::UNUSED,
+            score: 0,
+            remaining: 0,
+        });
+    }
+
+    #[profiling::function]
+    fn reorder_cmds(&mut self) {
+        self.cmds.clear();
+        self.cmds.reserve(self.pending.len());
         self.ready_successors.clear();
 
-        // Initial roots all score zero. Every successor released below has a positive score,
-        // so take the next root in local order only after the ready successors are exhausted.
-        let mut roots = self
-            .predecessor_counts
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &count)| (count == 0).then_some(idx));
-
-        self.reordered.clear();
-        self.reordered.reserve(cmd_count);
-
-        // Keep the best successor outside the heap. A chain with a single ready successor
-        // never needs to push it and immediately pop it again.
+        // Pending slots were appended in reverse order: larger indices break ties in favor
+        // of earlier commands. Roots score zero, so every ready successor outranks them.
+        let mut roots = (0..self.pending.len()).rev();
         let mut next_ready = None;
         while let Some(local_idx) = next_ready
             .take()
-            .map(|(_, Reverse(idx))| idx)
-            .or_else(|| roots.next())
+            .map(|(_, idx)| idx)
+            .or_else(|| roots.find(|&idx| self.pending[idx].score == 0))
         {
             next_ready = self.ready_successors.pop();
-            self.reordered.push(self.cmds[local_idx]);
+            let cmd = &self.pending[local_idx];
+            self.cmds.push(cmd.cmd_idx);
 
-            for &successor_idx in &self.successors[local_idx] {
-                let remaining = &mut self.remaining_predecessors[successor_idx];
-
-                debug_assert!(*remaining > 0);
-
-                *remaining -= 1;
-
-                if *remaining != 0 {
+            for &successor_idx in &self.successors[cmd.successors.clone()] {
+                let successor = &mut self.pending[successor_idx];
+                debug_assert!(successor.remaining > 0);
+                successor.remaining -= 1;
+                if successor.remaining != 0 {
                     continue;
                 }
 
-                let mut candidate = (
-                    self.predecessor_counts[successor_idx],
-                    Reverse(successor_idx),
-                );
+                // A chain with a single ready successor never needs to touch the heap.
+                let mut candidate = (successor.score, successor_idx);
                 if let Some(best) = &mut next_ready {
                     if candidate > *best {
                         std::mem::swap(best, &mut candidate);
@@ -2439,249 +2260,87 @@ impl Schedule {
         }
 
         assert_eq!(
-            self.reordered.len(),
-            cmd_count,
+            self.cmds.len(),
+            self.pending.len(),
             "command dependency cycle detected"
         );
-
-        self.cmds.clear();
-        self.cmds.append(&mut self.reordered);
     }
 
-    fn schedule_node(&mut self, node_idx: usize) {
-        let cmd_count = self.access_index.accessed_nodes_by_cmd.len();
-        let Some(&last_target_cmd_idx) = self.access_index.cmds_by_node[node_idx].last() else {
-            self.cmds.clear();
-            return;
-        };
-
-        let dense_threshold = cmd_count - cmd_count / 4;
-        let target_end = last_target_cmd_idx + 1;
-        // A node cannot require commands after its last use. Skip prediction for small prefixes
-        // and those that cannot be dense.
-        if cmd_count < 8 || target_end < dense_threshold {
-            self.schedule_required_node_prefixes([(node_idx, cmd_count)]);
-            return;
-        }
-
-        let key = NodeScheduleKey {
-            node_idx,
-            cmd_count,
-            node_count: self.access_index.cmds_by_node.len(),
-            resource_set_count: self.access_index.cmds_by_resource_set.len(),
-        };
-        let hint = NODE_SCHEDULE_HINTS.with_borrow_mut(|hints| hints.find(key));
-
-        if hint.is_some_and(|(_, prefer_reverse)| prefer_reverse) {
-            self.schedule_node_backwards(node_idx, target_end);
-        } else {
-            self.schedule_required_node_prefixes([(node_idx, cmd_count)]);
-        }
-
-        let dense = self.cmds.len() >= dense_threshold;
-        // After a sparse result, require two dense results before trying reverse again. This
-        // avoids repeatedly scanning sparse prefixes when different streams share a key.
-        let prefer_reverse = dense && hint.is_none_or(|(was_dense, _)| was_dense);
-        if hint != Some((dense, prefer_reverse)) {
-            NODE_SCHEDULE_HINTS.with_borrow_mut(|hints| hints.remember(key, dense, prefer_reverse));
-        }
+    fn reset(&mut self, node_count: usize, set_count: usize) {
+        self.next_node_user.clear();
+        self.next_node_user.resize(node_count, Self::UNUSED);
+        self.next_set_user.clear();
+        self.next_set_user.resize(set_count, Self::UNUSED);
+        self.pending.clear();
+        self.successors.clear();
     }
 
-    fn schedule_node_backwards(&mut self, node_idx: usize, end_cmd_idx: usize) {
-        let needed_nodes = &mut self.node_schedule.needed_nodes;
-        let node_count = self.access_index.cmds_by_node.len();
-        needed_nodes.grow(node_count);
-        needed_nodes.set_range(..node_count, false);
-        needed_nodes.insert(node_idx);
+    fn select(&mut self, cmds: &[CommandData], selection: ScheduleSelection) {
+        let prefix = match selection {
+            ScheduleSelection::All => cmds,
+            ScheduleSelection::Node(node) => {
+                self.next_node_user[node] = Self::TARGET;
+                cmds
+            }
+            ScheduleSelection::Dependencies(first) => {
+                // Seed the inputs, excluding the command itself. The target has no earlier use.
+                for node in cmds[first].nodes() {
+                    self.next_node_user[node] = Self::TARGET;
+                }
+                for set in cmds[first].resource_set_indices() {
+                    self.next_set_user[set.as_usize()] = Self::TARGET;
+                }
+                &cmds[..first]
+            }
+        };
 
-        let needed_sets = &mut self.node_schedule.needed_resource_sets;
-        let resource_set_count = self.access_index.cmds_by_resource_set.len();
-        needed_sets.grow(resource_set_count);
-        needed_sets.set_range(..resource_set_count, false);
-
-        let nodes_by_cmd = &self.access_index.accessed_nodes_by_cmd[..end_cmd_idx];
-        let sets_by_cmd = &self.access_index.accessed_resource_sets_by_cmd[..end_cmd_idx];
-
-        self.cmds.clear();
-        // Every selected command requires all earlier users of each resource it accesses.
-        // In reverse order those users have yet to be visited.
-        for (cmd_idx, (nodes, sets)) in nodes_by_cmd.iter().zip(sets_by_cmd).enumerate().rev() {
-            if nodes.iter().any(|&idx| needed_nodes.contains(idx))
-                || sets.iter().any(|idx| needed_sets.contains(idx.as_usize()))
+        // A selected command requires every earlier user of its resources. In reverse order
+        // those commands are still ahead of us, and each resource's next user is known.
+        for (cmd_idx, cmd) in prefix.iter().enumerate().rev() {
+            if matches!(selection, ScheduleSelection::All)
+                || cmd
+                    .nodes()
+                    .any(|node| self.next_node_user[node] != Self::UNUSED)
+                || (!self.next_set_user.is_empty()
+                    && cmd
+                        .resource_set_indices()
+                        .any(|set| self.next_set_user[set.as_usize()] != Self::UNUSED))
             {
-                self.cmds.push(cmd_idx);
-                for &idx in nodes {
-                    needed_nodes.insert(idx);
-                }
-                for &idx in sets {
-                    needed_sets.insert(idx.as_usize());
-                }
+                self.push_cmd(cmd_idx, cmd.nodes(), cmd.resource_set_indices());
             }
         }
-        self.cmds.reverse();
     }
 
-    fn schedule_dependency_cmds_before_target_access(
-        target_node_idx: usize,
-        first_target_cmd_idx: usize,
-        schedule: &mut Schedule,
-    ) {
-        let required_node_prefixes = schedule
-            .access_index
-            .read_nodes_for_cmd(first_target_cmd_idx)
-            .filter(|&node_idx| node_idx != target_node_idx)
-            .map(|node_idx| (node_idx, first_target_cmd_idx))
-            .collect::<SmallVec<[_; 8]>>();
-        let required_resource_set_prefixes = schedule
-            .access_index
-            .read_resource_sets_for_cmd(first_target_cmd_idx)
-            .map(|resource_set_idx| (resource_set_idx, first_target_cmd_idx))
-            .collect::<SmallVec<[_; 2]>>();
-
-        schedule.schedule_required_prefixes(required_node_prefixes, required_resource_set_prefixes);
-    }
-
-    fn schedule_required_node_prefixes(
+    /// A resource shared by every command forces the original order. Probe just the first
+    /// declaration in each namespace so a shared array need not be traversed in full.
+    fn try_original_order(
         &mut self,
-        required_prefixes: impl IntoIterator<Item = (usize, usize)>,
-    ) {
-        self.schedule_required_prefixes(
-            required_prefixes,
-            std::iter::empty::<(ResourceSetIndex, usize)>(),
-        );
-    }
+        count: usize,
+        nodes: impl Iterator<Item = Option<NodeIndex>>,
+        sets: impl Iterator<Item = Option<ResourceSetIndex>>,
+    ) -> bool {
+        fn shared<T: Eq>(mut ids: impl Iterator<Item = Option<T>>) -> bool {
+            let Some(Some(first)) = ids.next() else {
+                return false;
+            };
+            ids.all(|id| id.is_some_and(|id| id == first))
+        }
 
-    fn schedule_required_prefixes(
-        &mut self,
-        required_node_prefixes: impl IntoIterator<Item = (usize, usize)>,
-        required_resource_set_prefixes: impl IntoIterator<Item = (ResourceSetIndex, usize)>,
-    ) {
+        if count >= 3 && !shared(nodes) && !shared(sets) {
+            return false;
+        }
+
         self.cmds.clear();
-        self.node_schedule.covered_resource_set_prefixes.clear();
-        self.node_schedule
-            .covered_resource_set_prefixes
-            .resize(self.access_index.cmds_by_resource_set.len(), 0);
-        self.node_schedule.covered_node_prefixes.clear();
-        self.node_schedule
-            .covered_node_prefixes
-            .resize(self.access_index.cmds_by_node.len(), 0);
-        self.node_schedule.pending_cmds.clear();
-        self.node_schedule.selected_cmds.clear();
-        self.node_schedule.selected_cmds.grow(
-            self.access_index
-                .accessed_nodes_by_cmd
-                .len()
-                .max(self.access_index.accessed_resource_sets_by_cmd.len()),
-        );
-
-        for (node_idx, end_cmd_idx) in required_node_prefixes {
-            ScheduleScratch::schedule_node_prefix(
-                &self.access_index,
-                &mut self.cmds,
-                &mut self.node_schedule,
-                node_idx,
-                end_cmd_idx,
-            );
-        }
-
-        for (resource_set_idx, end_cmd_idx) in required_resource_set_prefixes {
-            ScheduleScratch::schedule_resource_set_prefix(
-                &self.access_index,
-                &mut self.cmds,
-                &mut self.node_schedule,
-                resource_set_idx,
-                end_cmd_idx,
-            );
-        }
-
-        while let Some(cmd_idx) = self.node_schedule.pending_cmds.pop() {
-            for node_idx in self.access_index.read_nodes_for_cmd(cmd_idx) {
-                ScheduleScratch::schedule_node_prefix(
-                    &self.access_index,
-                    &mut self.cmds,
-                    &mut self.node_schedule,
-                    node_idx,
-                    cmd_idx + 1,
-                );
-            }
-
-            for resource_set_idx in self.access_index.read_resource_sets_for_cmd(cmd_idx) {
-                ScheduleScratch::schedule_resource_set_prefix(
-                    &self.access_index,
-                    &mut self.cmds,
-                    &mut self.node_schedule,
-                    resource_set_idx,
-                    cmd_idx + 1,
-                );
-            }
-        }
-
-        self.cmds.sort_unstable();
+        self.cmds.extend(0..count);
+        true
     }
 }
 
-#[derive(Default)]
-struct ScheduleScratch {
-    covered_resource_set_prefixes: Vec<usize>,
-    covered_node_prefixes: Vec<usize>,
-    needed_nodes: FixedBitSet,
-    needed_resource_sets: FixedBitSet,
-    pending_cmds: Vec<usize>,
-    selected_cmds: FixedBitSet,
-}
-
-impl ScheduleScratch {
-    fn schedule_node_prefix(
-        access_index: &CommandAccessIndex,
-        schedule: &mut Vec<usize>,
-        scratch: &mut ScheduleScratch,
-        node_idx: usize,
-        end_cmd_idx: usize,
-    ) {
-        let node_cmds = &access_index.cmds_by_node[node_idx];
-        let end_prefix = node_cmds.partition_point(|&cmd_idx| cmd_idx < end_cmd_idx);
-        let start_prefix = scratch.covered_node_prefixes[node_idx];
-
-        if end_prefix <= start_prefix {
-            return;
-        }
-
-        scratch.covered_node_prefixes[node_idx] = end_prefix;
-
-        // Selecting any user of a resource requires the complete preceding resource prefix.
-        for &cmd_idx in &node_cmds[start_prefix..end_prefix] {
-            if !scratch.selected_cmds.put(cmd_idx) {
-                schedule.push(cmd_idx);
-                scratch.pending_cmds.push(cmd_idx);
-            }
-        }
-    }
-
-    fn schedule_resource_set_prefix(
-        access_index: &CommandAccessIndex,
-        schedule: &mut Vec<usize>,
-        scratch: &mut ScheduleScratch,
-        resource_set_idx: ResourceSetIndex,
-        end_cmd_idx: usize,
-    ) {
-        let index = resource_set_idx.as_usize();
-        let resource_set_cmds = &access_index.cmds_by_resource_set[index];
-        let end_prefix = resource_set_cmds.partition_point(|&cmd_idx| cmd_idx < end_cmd_idx);
-        let start_prefix = scratch.covered_resource_set_prefixes[index];
-
-        if end_prefix <= start_prefix {
-            return;
-        }
-
-        scratch.covered_resource_set_prefixes[index] = end_prefix;
-
-        for &cmd_idx in &resource_set_cmds[start_prefix..end_prefix] {
-            if !scratch.selected_cmds.put(cmd_idx) {
-                schedule.push(cmd_idx);
-                scratch.pending_cmds.push(cmd_idx);
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+enum ScheduleSelection {
+    All,
+    Dependencies(usize),
+    Node(NodeIndex),
 }
 
 /// Semaphore information used during `queue_submit2` submission.
@@ -4691,7 +4350,7 @@ impl Submission {
     fn lease_scheduled_resources<P>(
         &mut self,
         pool: &mut P,
-        schedule: &[usize],
+        scheduled_count: usize,
     ) -> Result<(), DriverError>
     where
         P: SubmissionPool,
@@ -4699,7 +4358,7 @@ impl Submission {
         PipelineStageAccessFlags::with_external_render_pass_accesses(
             self.graph.resources.len(),
             |external_accesses| {
-                for pass_idx in schedule.iter().copied() {
+                for pass_idx in 0..scheduled_count {
                     // At the time this function runs the pass will already have been optimized into a
                     // larger pass made out of anything that might have been merged into it - so we
                     // only care about one pass at a time here
@@ -4802,6 +4461,47 @@ impl Submission {
                 Ok(())
             },
         )
+    }
+
+    fn log_node_schedule(&self, schedule: &Schedule) {
+        if log_enabled!(Debug) {
+            if !schedule.cmds.is_empty() {
+                debug!(
+                    "schedule: {}",
+                    schedule
+                        .cmds
+                        .iter()
+                        .copied()
+                        .map(|idx| format!("[{}: {}]", idx, self.graph.cmds[idx].name()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+
+            if log_enabled!(Trace) {
+                let mut scheduled = schedule
+                    .pending
+                    .iter()
+                    .rev()
+                    .map(|cmd| cmd.cmd_idx)
+                    .peekable();
+                let unscheduled = (0..self.graph.cmds.len())
+                    .filter(|cmd_idx| scheduled.next_if_eq(cmd_idx).is_none())
+                    .collect::<Box<_>>();
+
+                if !unscheduled.is_empty() {
+                    trace!(
+                        "delaying: {}",
+                        unscheduled
+                            .iter()
+                            .copied()
+                            .map(|idx| format!("[{}: {}]", idx, self.graph.cmds[idx].name()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+        }
     }
 
     fn memory_barrier2(barrier: GlobalBarrier<'_>) -> vk::MemoryBarrier2<'static> {
@@ -4945,34 +4645,49 @@ impl Submission {
         count
     }
 
-    // Merge contiguous scheduled graphics commands with compatible attachments. Scheduled command
-    // order is final during this function.
+    // Pack the selected commands first, merging compatible graphics commands in recording order.
+    // The returned prefix length is valid until recording drains it.
     #[profiling::function]
-    fn merge_scheduled_cmds(&mut self, schedule: &mut Vec<usize>) {
-        thread_local! {
-            static CMD_SLOTS: RefCell<Vec<Option<CommandData>>> = Default::default();
+    fn merge_scheduled_cmds(&mut self, schedule: &[usize]) -> usize {
+        #[derive(Default)]
+        struct MergeScratch {
+            cmds: Vec<Option<CommandData>>,
+            query_remap: Vec<(usize, usize)>,
         }
 
-        CMD_SLOTS.with_borrow_mut(|cmds| {
+        thread_local! {
+            static MERGE: RefCell<MergeScratch> = Default::default();
+        }
+
+        // A single command cannot merge. Move only the commands before it, keeping the
+        // remaining graph in declaration order. Queries need the general remapping below.
+        if let &[cmd_idx] = schedule
+            && self.graph.timestamp_queries.is_none()
+        {
+            self.graph.cmds[..=cmd_idx].rotate_right(1);
+            return 1;
+        }
+
+        MERGE.with_borrow_mut(|MergeScratch { cmds, query_remap }| {
             debug_assert!(cmds.is_empty());
 
             let old_cmd_len = self.graph.cmds.len();
-            let mut old_to_new_cmd = vec![(0, 0); old_cmd_len + 1];
+            let remap_queries = self.graph.timestamp_queries.is_some();
+            if remap_queries {
+                query_remap.resize(old_cmd_len + 1, (0, 0));
+            }
+
             cmds.extend(self.graph.cmds.drain(..).map(Some));
 
             let mut schedule_idx = 0;
-
-            // debug!("attempting to merge {} passes", schedule.len(),);
-
             while schedule_idx < schedule.len() {
                 let first_cmd_idx = schedule[schedule_idx];
-                let mut cmd = cmds[schedule[schedule_idx]]
-                    .take()
-                    .expect("missing scheduled cmd");
+                let mut cmd = cmds[first_cmd_idx].take().expect("missing scheduled cmd");
                 let new_cmd_idx = self.graph.cmds.len();
-                old_to_new_cmd[first_cmd_idx] = (new_cmd_idx, 0);
+                if remap_queries {
+                    query_remap[first_cmd_idx] = (new_cmd_idx, 0);
+                }
 
-                // Find candidates
                 let merge_start = schedule_idx + 1;
                 let merge_end = merge_start
                     + Self::mergeable_command_count(
@@ -4982,81 +4697,72 @@ impl Submission {
                         &self.graph.resources,
                     );
 
-                if log_enabled!(Trace) && merge_start != merge_end {
-                    trace!(
-                        "merging {} passes into [{schedule_idx}: {}]",
-                        merge_end - merge_start,
-                        cmd.name()
-                    );
+                if merge_start == merge_end {
+                    self.graph.cmds.push(cmd);
+                    schedule_idx = merge_end;
+                    continue;
                 }
 
-                let mut name = cmd.name().to_owned();
+                trace!(
+                    "merging {} passes into [{schedule_idx}: {}]",
+                    merge_end - merge_start,
+                    cmd.name()
+                );
 
-                // Grow the merged cmd once, not per merge
+                let merging = &schedule[merge_start..merge_end];
+                let others = merging
+                    .iter()
+                    .map(|&idx| cmds[idx].as_ref().expect("missing scheduled cmd"));
+                cmd.execs
+                    .reserve(others.clone().map(|other| other.execs.len()).sum());
+
+                #[cfg(debug_assertions)]
                 {
-                    let mut additional_name_len = 0;
-                    let mut additional_exec_count = 0;
-                    for merge_idx in merge_start..merge_end {
-                        let other = cmds[schedule[merge_idx]]
-                            .as_ref()
-                            .expect("missing scheduled cmd");
-                        additional_name_len += other.name().len() + 3;
-                        additional_exec_count += other.execs.len();
+                    let mut name = cmd.name().to_owned();
+                    name.reserve(others.clone().map(|other| other.name().len() + 3).sum());
+                    for other in others {
+                        name.push_str(" + ");
+                        name.push_str(other.name());
                     }
-
-                    name.reserve(additional_name_len);
-                    cmd.execs.reserve(additional_exec_count);
+                    cmd.name = Some(name);
                 }
 
-                let mut exec_offset = cmd.execs.len();
-                for merge_idx in merge_start..merge_end {
-                    let old_cmd_idx = schedule[merge_idx];
-                    let mut other = cmds[schedule[merge_idx]]
-                        .take()
-                        .expect("missing scheduled cmd");
-                    old_to_new_cmd[old_cmd_idx] = (new_cmd_idx, exec_offset);
-                    exec_offset += other.execs.len();
-                    name.push_str(" + ");
-                    name.push_str(other.name());
+                for &old_cmd_idx in merging {
+                    let mut other = cmds[old_cmd_idx].take().expect("missing scheduled cmd");
+                    if remap_queries {
+                        query_remap[old_cmd_idx] = (new_cmd_idx, cmd.execs.len());
+                    }
                     cmd.tracking.extend(take(&mut other.tracking));
                     cmd.execs.append(&mut other.execs);
                 }
 
-                #[cfg(debug_assertions)]
-                {
-                    cmd.name = Some(name);
-                }
-
                 self.graph.cmds.push(cmd);
-                schedule_idx += 1 + merge_end - merge_start;
+                schedule_idx = merge_end;
             }
 
-            // Reschedule cmds
-            schedule.truncate(self.graph.cmds.len());
-
-            for (idx, cmd_idx) in schedule.iter_mut().enumerate() {
-                *cmd_idx = idx;
-            }
-
-            // Add the remaining cmds back into the graph for later
+            let scheduled_count = self.graph.cmds.len();
             for (old_cmd_idx, cmd) in cmds.drain(..).enumerate() {
                 let Some(cmd) = cmd else {
                     continue;
                 };
 
-                old_to_new_cmd[old_cmd_idx] = (self.graph.cmds.len(), 0);
+                if remap_queries {
+                    query_remap[old_cmd_idx] = (self.graph.cmds.len(), 0);
+                }
                 self.graph.cmds.push(cmd);
             }
-            old_to_new_cmd[old_cmd_len] = (self.graph.cmds.len(), 0);
 
             if let Some(timestamp_queries) = &mut self.graph.timestamp_queries {
+                query_remap[old_cmd_len] = (self.graph.cmds.len(), 0);
                 for query in timestamp_queries.iter_mut().flatten() {
-                    let (command_idx, exec_idx) = old_to_new_cmd[query.command_idx];
+                    let (command_idx, exec_idx) = query_remap[query.command_idx];
                     query.command_idx = command_idx;
                     query.exec_idx += exec_idx;
                 }
             }
-        });
+
+            scheduled_count
+        })
     }
 
     fn next_subpass(cmd: &CommandBuffer) {
@@ -5251,30 +4957,12 @@ impl Submission {
     where
         P: SubmissionPool,
     {
-        if self.graph.cmds.is_empty() {
+        let scheduled_count = self.schedule_cmds(ScheduleSelection::All);
+        if scheduled_count == 0 {
             return Ok(());
         }
 
-        thread_local! {
-            static SCHEDULE: RefCell<Schedule> = Default::default();
-        }
-
-        SCHEDULE.with_borrow_mut(|schedule| {
-            schedule
-                .access_index
-                .update(&self.graph, self.graph.cmds.len());
-            schedule.cmds.clear();
-            schedule.cmds.extend(0..self.graph.cmds.len());
-
-            debug_assert!(
-                schedule.cmds.windows(2).all(|w| w[0] <= w[1]),
-                "Unsorted schedule"
-            );
-
-            schedule.reorder_cmds(self.graph.cmds.len());
-            self.merge_scheduled_cmds(&mut schedule.cmds);
-            self.lease_scheduled_resources(pool, &schedule.cmds)
-        })
+        self.lease_scheduled_resources(pool, scheduled_count)
     }
 
     fn prepare_timestamp_queries_for_commands(
@@ -6810,35 +6498,6 @@ impl Submission {
         });
     }
 
-    #[profiling::function]
-    fn record_impl<P>(
-        &mut self,
-        pool: &mut P,
-        cmd_buf: &CommandBuffer,
-        ownership: &mut RecordingOwnership,
-    ) -> Result<(), DriverError>
-    where
-        P: SubmissionPool,
-    {
-        if self.graph.cmds.is_empty() {
-            return Ok(());
-        }
-
-        thread_local! {
-            static SCHEDULE: RefCell<Schedule> = Default::default();
-        }
-
-        SCHEDULE.with_borrow_mut(|schedule| {
-            schedule
-                .access_index
-                .update(&self.graph, self.graph.cmds.len());
-            schedule.cmds.clear();
-            schedule.cmds.extend(0..self.graph.cmds.len());
-
-            self.record_scheduled_cmds(pool, cmd_buf, schedule, self.graph.cmds.len(), ownership)
-        })
-    }
-
     fn record_node<P>(
         &mut self,
         resource_pool: &mut P,
@@ -6865,30 +6524,6 @@ impl Submission {
         }
     }
 
-    #[profiling::function]
-    fn record_node_cmds<P>(
-        &mut self,
-        pool: &mut P,
-        cmd_buf: &CommandBuffer,
-        node_idx: usize,
-        end_cmd_idx: usize,
-        ownership: &mut RecordingOwnership,
-    ) -> Result<(), DriverError>
-    where
-        P: SubmissionPool,
-    {
-        thread_local! {
-            static SCHEDULE: RefCell<Schedule> = Default::default();
-        }
-
-        SCHEDULE.with_borrow_mut(|schedule| {
-            schedule.access_index.update(&self.graph, end_cmd_idx);
-
-            self.schedule_node_cmds(node_idx, end_cmd_idx, schedule);
-            self.record_scheduled_cmds(pool, cmd_buf, schedule, end_cmd_idx, ownership)
-        })
-    }
-
     pub(crate) fn record_prepared_command_stream(
         &mut self,
         cmd_buf: &CommandBuffer,
@@ -6905,8 +6540,10 @@ impl Submission {
 
         let result = (|| {
             if self.recorded_commands.is_empty() {
-                let schedule = (0..self.graph.cmds.len()).collect::<Vec<_>>();
-                self.lease_scheduled_resources(&mut HashPool::new(&cmd_buf.device), &schedule)?;
+                self.lease_scheduled_resources(
+                    &mut HashPool::new(&cmd_buf.device),
+                    self.graph.cmds.len(),
+                )?;
             }
 
             self.record_prepared_command_stream_inner(cmd_buf, values)
@@ -6928,23 +6565,13 @@ impl Submission {
     ) -> Result<(), DriverError> {
         let mut ownership = RecordingOwnership::default();
 
-        thread_local! {
-            static SCHEDULE: RefCell<Schedule> = Default::default();
-        }
-
-        SCHEDULE.with_borrow_mut(|schedule| {
-            schedule
-                .access_index
-                .update(&self.graph, self.graph.cmds.len());
-            schedule.cmds.clear();
-            schedule.cmds.extend(0..self.graph.cmds.len());
-            self.track_pending_transfers(
-                schedule,
-                cmd_buf.info.queue_family_index,
-                &mut ownership,
-                ResourceSetSynchronization::DeferredToOuterBoundary,
-            );
-        });
+        // Preparation already put every command in recording order.
+        self.track_pending_transfers(
+            0..self.graph.cmds.len(),
+            cmd_buf.info.queue_family_index,
+            &mut ownership,
+            ResourceSetSynchronization::DeferredToOuterBoundary,
+        );
 
         self.record_cmd_prefix(
             cmd_buf,
@@ -6976,19 +6603,12 @@ impl Submission {
 
         // We record up to but not including the first command which accesses the target node.
         if let Some(end_pass_idx) = self.graph.first_node_access_pass_index(resource_node) {
-            thread_local! {
-                static SCHEDULE: RefCell<Schedule> = Default::default();
-            }
-
-            SCHEDULE.with_borrow_mut(|tls| {
-                tls.access_index.update(&self.graph, end_pass_idx + 1);
-                Schedule::schedule_dependency_cmds_before_target_access(
-                    node_idx,
-                    end_pass_idx,
-                    tls,
-                );
-                self.record_scheduled_cmds(pool, cmd_buf, tls, end_pass_idx, ownership)
-            })?;
+            self.record_scheduled_cmds(
+                pool,
+                cmd_buf,
+                ScheduleSelection::Dependencies(end_pass_idx),
+                ownership,
+            )?;
         }
 
         Ok(())
@@ -7011,12 +6631,7 @@ impl Submission {
 
         debug_assert!(self.graph.resources.get(node_idx).is_some());
 
-        if self.graph.cmds.is_empty() {
-            return Ok(());
-        }
-
-        let end_pass_idx = self.graph.cmds.len();
-        self.record_node_cmds(pool, cmd_buf, node_idx, end_pass_idx, ownership)
+        self.record_scheduled_cmds(pool, cmd_buf, ScheduleSelection::Node(node_idx), ownership)
     }
 
     #[profiling::function]
@@ -7197,36 +6812,20 @@ impl Submission {
         &mut self,
         pool: &mut P,
         cmd_buf: &CommandBuffer,
-        schedule: &mut Schedule,
-        end_cmd_idx: usize,
+        selection: ScheduleSelection,
         ownership: &mut RecordingOwnership,
     ) -> Result<(), DriverError>
     where
         P: SubmissionPool,
     {
-        if schedule.cmds.is_empty() {
+        let scheduled_count = self.schedule_cmds(selection);
+        if scheduled_count == 0 {
             return Ok(());
         }
 
-        // // Print some handy details or hit a breakpoint if you set the flag
-        // if log_enabled!(Debug) && self.graph.debug {
-        //     debug!("resolving the following graph:\n\n{:#?}\n\n", self.graph);
-        // }
-
-        debug_assert!(
-            schedule.cmds.windows(2).all(|w| w[0] <= w[1]),
-            "Unsorted schedule"
-        );
-
-        // Optimize the schedule; requesting the required resources it needs
-        schedule.reorder_cmds(end_cmd_idx);
-        self.merge_scheduled_cmds(&mut schedule.cmds);
-        // Merging packs the selected commands first, in recording order.
-        let scheduled_count = schedule.cmds.len();
-        debug_assert!(schedule.cmds.iter().copied().eq(0..scheduled_count));
-        self.lease_scheduled_resources(pool, &schedule.cmds)?;
+        self.lease_scheduled_resources(pool, scheduled_count)?;
         self.track_pending_transfers(
-            schedule,
+            0..scheduled_count,
             cmd_buf.info.queue_family_index,
             ownership,
             ResourceSetSynchronization::Enabled,
@@ -7282,44 +6881,18 @@ impl Submission {
 
         self.remap_timestamp_queries_after_removing_scheduled(scheduled_count);
 
-        thread_local! {
-            static PASSES: RefCell<Vec<CommandData>> = Default::default();
-        }
-
-        PASSES.with_borrow_mut(|passes| {
-            debug_assert!(passes.is_empty());
-
-            // We have to keep the bindings and pipelines alive until the gpu is done
-            while let Some(schedule_idx) = schedule.cmds.pop() {
-                debug_assert!(!self.graph.cmds.is_empty());
-
-                while let Some(cmd) = self.graph.cmds.pop() {
-                    let cmd_idx = self.graph.cmds.len();
-
-                    if cmd_idx == schedule_idx {
-                        // This was a scheduled cmd - store it!
-
-                        self.submit_retained.push(SubmittedCommand {
-                            cmd,
-                            _resources: self
-                                .recorded_commands
-                                .pop()
-                                .expect("missing recorded command"),
-                        });
-                        break;
-                    } else {
-                        debug_assert!(cmd_idx > schedule_idx);
-
-                        passes.push(cmd);
-                    }
+        // Retain the recorded prefix until the GPU is done. Drain leaves the suffix in order.
+        self.submit_retained
+            .extend(self.graph.cmds.drain(..scheduled_count).rev().map(|cmd| {
+                SubmittedCommand {
+                    cmd,
+                    _resources: self
+                        .recorded_commands
+                        .pop()
+                        .expect("missing recorded command"),
                 }
-            }
-
-            debug_assert!(self.recorded_commands.is_empty());
-
-            // Put the other passes back for future resolves
-            self.graph.cmds.extend(passes.drain(..).rev());
-        });
+            }));
+        debug_assert!(self.recorded_commands.is_empty());
 
         log::trace!("Recorded passes");
 
@@ -7340,7 +6913,12 @@ impl Submission {
         let _ = CommandBufferDebugLabel::begin(cmd_buf, "graph submission");
 
         match selection {
-            RecordSelection::All => self.record_impl(resource_pool, cmd_buf, ownership),
+            RecordSelection::All => self.record_scheduled_cmds(
+                resource_pool,
+                cmd_buf,
+                ScheduleSelection::All,
+                ownership,
+            ),
             RecordSelection::Dependencies(node) => match node {
                 AnyNode::AccelerationStructure(node) => {
                     self.record_resource_dependencies_impl(resource_pool, cmd_buf, node, ownership)
@@ -7442,60 +7020,29 @@ impl Submission {
         acquired_resource_sets.contains(access.acquisition_index(resource_set_count))
     }
 
-    /// Mutates a schedule of command indices that are required to be executed, in order, for the
-    /// given node.
-    #[profiling::function]
-    fn schedule_node_cmds(&self, node_idx: usize, end_cmd_idx: usize, schedule: &mut Schedule) {
-        trace!("scheduling node {node_idx}");
-        schedule.schedule_node(node_idx);
-
-        if log_enabled!(Debug) {
-            if !schedule.cmds.is_empty() {
-                debug!(
-                    "schedule: {}",
-                    schedule
-                        .cmds
-                        .iter()
-                        .copied()
-                        .map(|idx| format!("[{}: {}]", idx, self.graph.cmds[idx].name()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
-
-            if log_enabled!(Trace) {
-                let mut scheduled = schedule.cmds.iter().copied().peekable();
-                let unscheduled = (0..end_cmd_idx)
-                    .filter(|cmd_idx| scheduled.next_if_eq(cmd_idx).is_none())
-                    .collect::<Box<_>>();
-
-                if !unscheduled.is_empty() {
-                    trace!(
-                        "delaying: {}",
-                        unscheduled
-                            .iter()
-                            .copied()
-                            .map(|idx| format!("[{}: {}]", idx, self.graph.cmds[idx].name()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-
-                if end_cmd_idx < self.graph.cmds.len() {
-                    trace!(
-                        "ignoring: {}",
-                        self.graph.cmds[end_cmd_idx..]
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, cmd)| {
-                                format!("[{}: {}]", idx + end_cmd_idx, cmd.name())
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-            }
+    fn schedule_cmds(&mut self, selection: ScheduleSelection) -> usize {
+        if self.graph.cmds.is_empty() {
+            return 0;
         }
+
+        thread_local! {
+            static SCHEDULE: RefCell<Schedule> = Default::default();
+        }
+
+        // Release the scratch borrow before recording can invoke a nested command stream.
+        SCHEDULE.with_borrow_mut(|schedule| {
+            schedule.plan(&self.graph, selection);
+            if let ScheduleSelection::Node(node) = selection {
+                trace!("scheduling node {node}");
+                self.log_node_schedule(schedule);
+            }
+
+            if schedule.cmds.is_empty() {
+                return 0;
+            }
+
+            self.merge_scheduled_cmds(&schedule.cmds)
+        })
     }
 
     fn set_scissor(cmd_buf: &CommandBuffer, x: i32, y: i32, width: u32, height: u32) {
@@ -7619,12 +7166,7 @@ impl Submission {
         queue_family_index: u32,
         ownership: &mut RecordingOwnership,
     ) {
-        let Some(resource_set) = self
-            .graph
-            .resource_sets
-            .get_image(resource_set_idx)
-            .cloned()
-        else {
+        let Some(resource_set) = self.graph.resource_sets.get_image(resource_set_idx) else {
             return;
         };
         let next_access = ImageAccessType::SampledRead.access_type();
@@ -7705,26 +7247,21 @@ impl Submission {
 
     fn track_pending_transfers(
         &mut self,
-        schedule: &Schedule,
+        cmd_indices: Range<usize>,
         queue_family_index: u32,
         ownership: &mut RecordingOwnership,
         resource_set_synchronization: ResourceSetSynchronization,
     ) {
         let resource_count = self.graph.resources.len();
-        let mut seen_resource_sets = FixedBitSet::with_capacity(self.graph.resource_sets.len());
+        let set_count = match resource_set_synchronization {
+            ResourceSetSynchronization::Enabled => self.graph.resource_sets.len(),
+            ResourceSetSynchronization::DeferredToOuterBoundary => 0,
+        };
+        let mut seen_resource_sets = FixedBitSet::with_capacity(set_count);
+        let mut new_sets = SmallVec::<[ResourceSetIndex; 2]>::new();
 
-        for cmd_idx in schedule.cmds.iter().copied() {
+        for cmd_idx in cmd_indices {
             let cmd = &self.graph.cmds[cmd_idx];
-            let resource_set_indices =
-                if resource_set_synchronization == ResourceSetSynchronization::Enabled {
-                    cmd.execs
-                        .iter()
-                        .flat_map(|exec| &exec.resource_set_accesses)
-                        .map(|access| access.resource_set_idx)
-                        .collect::<SmallVec<[_; 2]>>()
-                } else {
-                    SmallVec::new()
-                };
             let is_graphics = cmd
                 .execs
                 .first()
@@ -7879,11 +7416,15 @@ impl Submission {
                 }
             }
 
-            for resource_set_idx in resource_set_indices {
-                if seen_resource_sets.put(resource_set_idx.as_usize()) {
-                    continue;
-                }
+            if set_count == 0 {
+                continue;
+            }
 
+            new_sets.extend(
+                cmd.resource_set_indices()
+                    .filter(|idx| !seen_resource_sets.put(idx.as_usize())),
+            );
+            for resource_set_idx in new_sets.drain(..) {
                 self.track_pending_image_set_transfers(
                     resource_set_idx,
                     queue_family_index,
@@ -8934,7 +8475,7 @@ impl TrackedImageBarrier {
 #[doc(hidden)]
 pub mod bench {
     use {
-        super::{CommandAccessIndex, Schedule, Submission},
+        super::{Schedule, ScheduleSelection, Submission},
         crate::{Graph, resource::ResourceSetIndex},
     };
 
@@ -8951,11 +8492,14 @@ pub mod bench {
         ash::vk,
     };
 
-    /// Reusable benchmark harness for `Schedule::reorder_cmds`.
+    /// Reorders pre-extracted command declarations. This includes building dependency edges
+    /// but excludes walking executions; `ScheduleBenchHarness` measures the full planning path.
     pub struct ReorderBenchHarness {
+        nodes_by_cmd: Vec<Vec<usize>>,
+        resource_count: usize,
+        resource_set_count: usize,
         schedule: Schedule,
-        original_cmds: Vec<usize>,
-        end_cmd_idx: usize,
+        sets_by_cmd: Vec<Vec<ResourceSetIndex>>,
     }
 
     impl ReorderBenchHarness {
@@ -8971,10 +8515,11 @@ pub mod bench {
                 "short_lived_uses must be greater than zero"
             );
 
-            let mut cmds_by_node = vec![Vec::new(); spec.resource_count];
             let mut accessed_nodes_by_cmd = vec![Vec::new(); spec.cmd_count];
+            let mut cmds = Vec::new();
 
-            for (node_idx, cmds) in cmds_by_node.iter_mut().enumerate() {
+            for node_idx in 0..spec.resource_count {
+                cmds.clear();
                 let is_long_lived = node_idx < spec.long_lived_resource_count;
                 let uses = if is_long_lived {
                     spec.long_lived_uses.max(spec.short_lived_uses)
@@ -9020,25 +8565,12 @@ pub mod bench {
                 }
             }
 
-            for nodes in &mut accessed_nodes_by_cmd {
-                nodes.sort_unstable();
-                nodes.dedup();
-            }
-
-            let cmds = (0..spec.cmd_count).collect::<Vec<_>>();
-
             Self {
-                schedule: Schedule {
-                    access_index: CommandAccessIndex {
-                        cmds_by_node,
-                        accessed_nodes_by_cmd,
-                        ..Default::default()
-                    },
-                    cmds: cmds.clone(),
-                    ..Default::default()
-                },
-                original_cmds: cmds,
-                end_cmd_idx: spec.cmd_count,
+                nodes_by_cmd: accessed_nodes_by_cmd,
+                resource_count: spec.resource_count,
+                resource_set_count: 0,
+                schedule: Schedule::default(),
+                sets_by_cmd: vec![Vec::new(); spec.cmd_count],
             }
         }
 
@@ -9056,68 +8588,30 @@ pub mod bench {
                 "graph must contain resources or resource sets"
             );
 
-            let mut base = CommandAccessIndex::default();
-            base.update_from_cmds(&graph.cmds, base_resource_count, base_resource_set_count);
-
             let cmd_count = base_cmd_count * repeat_count;
-            let resource_count = base_resource_count * repeat_count;
-            let resource_set_count = base_resource_set_count * repeat_count;
-            let mut cmds_by_node = Vec::with_capacity(resource_count);
-            let mut cmds_by_resource_set = Vec::with_capacity(resource_set_count);
-            let mut accessed_nodes_by_cmd = Vec::with_capacity(cmd_count);
-            let mut accessed_resource_sets_by_cmd = Vec::with_capacity(cmd_count);
+            let mut nodes_by_cmd = Vec::with_capacity(cmd_count);
+            let mut sets_by_cmd = Vec::with_capacity(cmd_count);
 
             for copy_idx in 0..repeat_count {
-                let cmd_offset = copy_idx * base_cmd_count;
                 let resource_offset = copy_idx * base_resource_count;
                 let resource_set_offset = copy_idx * base_resource_set_count;
 
-                cmds_by_node.extend(base.cmds_by_node.iter().map(|cmds| {
-                    cmds.iter()
-                        .map(|cmd_idx| cmd_offset + cmd_idx)
-                        .collect::<Vec<_>>()
-                }));
-                accessed_nodes_by_cmd.extend(base.accessed_nodes_by_cmd.iter().map(|nodes| {
-                    nodes
-                        .iter()
-                        .map(|node_idx| resource_offset + node_idx)
-                        .collect::<Vec<_>>()
-                }));
-                cmds_by_resource_set.extend(base.cmds_by_resource_set.iter().map(|cmds| {
-                    cmds.iter()
-                        .map(|cmd_idx| cmd_offset + cmd_idx)
-                        .collect::<Vec<_>>()
-                }));
-                accessed_resource_sets_by_cmd.extend(
-                    base.accessed_resource_sets_by_cmd
-                        .iter()
-                        .map(|resource_sets| {
-                            resource_sets
-                                .iter()
-                                .map(|resource_set_idx| {
-                                    ResourceSetIndex::new(
-                                        resource_set_offset + resource_set_idx.as_usize(),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                );
+                for cmd in &graph.cmds {
+                    nodes_by_cmd.push(cmd.nodes().map(|node| resource_offset + node).collect());
+                    sets_by_cmd.push(
+                        cmd.resource_set_indices()
+                            .map(|set| ResourceSetIndex::new(resource_set_offset + set.as_usize()))
+                            .collect(),
+                    );
+                }
             }
 
-            let cmds = (0..cmd_count).collect::<Vec<_>>();
             Self {
-                schedule: Schedule {
-                    access_index: CommandAccessIndex {
-                        cmds_by_node,
-                        accessed_nodes_by_cmd,
-                        cmds_by_resource_set,
-                        accessed_resource_sets_by_cmd,
-                    },
-                    cmds: cmds.clone(),
-                    ..Default::default()
-                },
-                original_cmds: cmds,
-                end_cmd_idx: cmd_count,
+                nodes_by_cmd,
+                resource_count: base_resource_count * repeat_count,
+                resource_set_count: base_resource_set_count * repeat_count,
+                schedule: Schedule::default(),
+                sets_by_cmd,
             }
         }
 
@@ -9128,7 +8622,7 @@ pub mod bench {
 
         /// Returns the number of commands reordered by each benchmark iteration.
         pub fn cmd_count(&self) -> usize {
-            self.end_cmd_idx
+            self.nodes_by_cmd.len()
         }
 
         fn odd_stride(seed: u64, cmd_count: usize) -> usize {
@@ -9137,14 +8631,27 @@ pub mod bench {
             stride.min(cmd_count.max(1) - 1).max(1)
         }
 
-        /// Restores the original schedule, reorders it once, and returns a checksum.
+        /// Reorders one set of declarations and returns a checksum of the recording order.
         pub fn reorder_once(&mut self) -> u64 {
-            self.schedule.cmds.clear();
-            self.schedule
-                .cmds
-                .extend(self.original_cmds.iter().copied());
-
-            self.schedule.reorder_cmds(self.end_cmd_idx);
+            if !self.schedule.try_original_order(
+                self.cmd_count(),
+                self.nodes_by_cmd.iter().map(|nodes| nodes.first().copied()),
+                self.sets_by_cmd.iter().map(|sets| sets.first().copied()),
+            ) {
+                self.schedule
+                    .reset(self.resource_count, self.resource_set_count);
+                for (idx, (nodes, sets)) in self
+                    .nodes_by_cmd
+                    .iter()
+                    .zip(&self.sets_by_cmd)
+                    .enumerate()
+                    .rev()
+                {
+                    self.schedule
+                        .push_cmd(idx, nodes.iter().copied(), sets.iter().copied());
+                }
+                self.schedule.reorder_cmds();
+            }
 
             self.schedule
                 .cmds
@@ -9182,6 +8689,53 @@ pub mod bench {
 
         /// Typical cmd count for each long-lived resource.
         pub long_lived_uses: usize,
+    }
+
+    /// CPU scheduling from a finalized graph, including access discovery and selection.
+    #[derive(Default)]
+    pub struct ScheduleBenchHarness(Schedule);
+
+    impl ScheduleBenchHarness {
+        /// Selects all commands or the given output and returns the recording order.
+        pub fn plan(&mut self, submission: &Submission, node: Option<usize>) -> &[usize] {
+            self.0.plan(
+                submission.graph(),
+                node.map_or(ScheduleSelection::All, ScheduleSelection::Node),
+            );
+            &self.0.cmds
+        }
+
+        /// Includes packing selected commands into the prefix used by recording.
+        pub fn plan_and_pack(submission: &mut Submission, node: Option<usize>) -> usize {
+            submission.schedule_cmds(node.map_or(ScheduleSelection::All, ScheduleSelection::Node))
+        }
+
+        /// Builds a finalized graph with the same declarations as the synthetic reorder case.
+        pub fn synthetic(spec: ReorderBenchSpec) -> Submission {
+            use crate::{AnyResource, cmd::SubresourceRange, driver::buffer::BufferInfo};
+
+            let harness = ReorderBenchHarness::new(spec);
+            let mut graph = Graph::new();
+            for _ in 0..spec.resource_count {
+                graph.bind_stream_arg_resource(AnyResource::BufferArg(BufferInfo::device_mem(
+                    4,
+                    ash::vk::BufferUsageFlags::TRANSFER_SRC,
+                )));
+            }
+            for nodes in harness.nodes_by_cmd {
+                let mut cmd = graph.begin_cmd();
+                for idx in nodes {
+                    cmd.push_subresource_access_index(
+                        idx,
+                        SubresourceRange::Buffer((0..4).into()),
+                        crate::AccessType::TransferRead,
+                    );
+                }
+                cmd.record_cmd(|_| {}).end_cmd();
+            }
+
+            graph.finalize()
+        }
     }
 
     #[cfg(feature = "bench-internals")]
@@ -9656,7 +9210,7 @@ pub mod bench {
 
 #[doc(hidden)]
 pub mod fuzz {
-    use super::{CommandAccessIndex, Schedule};
+    use super::Schedule;
 
     #[derive(Clone, Copy, Debug)]
     pub struct ResourceAccess {
@@ -9691,11 +9245,10 @@ pub mod fuzz {
             }
         }
 
-        fn build_access_index(
+        fn normalize_accesses(
             cmd_count: usize,
             resource_accesses: &[Vec<ResourceAccess>],
-        ) -> (CommandAccessIndex, Vec<Vec<ResourceAccess>>) {
-            let mut cmds_by_node = Vec::with_capacity(resource_accesses.len());
+        ) -> (Vec<Vec<usize>>, Vec<Vec<ResourceAccess>>) {
             let mut accessed_nodes_by_cmd = vec![Vec::new(); cmd_count];
             let mut normalized_accesses = Vec::with_capacity(resource_accesses.len());
 
@@ -9723,29 +9276,24 @@ pub mod fuzz {
                     accessed_nodes_by_cmd[access.cmd_idx].push(node_idx);
                 }
 
-                cmds_by_node.push(deduped.iter().map(|access| access.cmd_idx).collect());
                 normalized_accesses.push(deduped);
             }
 
-            (
-                CommandAccessIndex {
-                    cmds_by_node,
-                    accessed_nodes_by_cmd,
-                    ..Default::default()
-                },
-                normalized_accesses,
-            )
+            (accessed_nodes_by_cmd, normalized_accesses)
         }
 
-        fn reference_reorder(access_index: CommandAccessIndex, cmd_count: usize) -> Vec<usize> {
+        pub(super) fn reference_reorder(
+            resource_accesses: &[Vec<ResourceAccess>],
+            cmd_count: usize,
+        ) -> Vec<usize> {
             if cmd_count < 3 {
                 return (0..cmd_count).collect();
             }
 
             let mut predecessors = vec![Vec::new(); cmd_count];
-            for resource_cmds in &access_index.cmds_by_node {
+            for resource_cmds in resource_accesses {
                 for pair in resource_cmds.windows(2) {
-                    predecessors[pair[1]].push(pair[0]);
+                    predecessors[pair[1].cmd_idx].push(pair[0].cmd_idx);
                 }
             }
 
@@ -9785,18 +9333,19 @@ pub mod fuzz {
             return;
         }
 
-        let (access_index, normalized_accesses) =
-            ResourceAccess::build_access_index(cmd_count, resource_accesses);
+        let (nodes_by_cmd, normalized_accesses) =
+            ResourceAccess::normalize_accesses(cmd_count, resource_accesses);
 
-        let mut schedule = Schedule {
-            access_index: access_index.clone(),
-            cmds: (0..cmd_count).collect(),
-            ..Default::default()
+        let mut schedule = Schedule::default();
+        let mut reorder = || {
+            schedule.reset(resource_accesses.len(), 0);
+            for (idx, nodes) in nodes_by_cmd.iter().enumerate().rev() {
+                schedule.push_cmd(idx, nodes.iter().copied(), std::iter::empty());
+            }
+            schedule.reorder_cmds();
+            schedule.cmds.clone()
         };
-
-        schedule.reorder_cmds(cmd_count);
-
-        let reordered = schedule.cmds.clone();
+        let reordered = reorder();
 
         assert_eq!(reordered.len(), cmd_count, "reordered cmd count changed");
 
@@ -9808,15 +9357,9 @@ pub mod fuzz {
             "reordered cmds are not a permutation"
         );
 
-        let mut repeat = Schedule {
-            access_index: access_index.clone(),
-            cmds: (0..cmd_count).collect(),
-            ..Default::default()
-        };
-        repeat.reorder_cmds(cmd_count);
-        assert_eq!(reordered, repeat.cmds, "reordering is not deterministic");
+        assert_eq!(reordered, reorder(), "reordering is not deterministic");
 
-        let expected = ResourceAccess::reference_reorder(access_index, cmd_count);
+        let expected = ResourceAccess::reference_reorder(&normalized_accesses, cmd_count);
         assert_eq!(
             reordered, expected,
             "reordering diverged from reference implementation"
@@ -9829,11 +9372,11 @@ pub mod fuzz {
 #[cfg(test)]
 mod test {
     use super::{
-        BufferClaim, BufferQueueOwnershipTransfer, CommandAccessIndex, CommandData,
-        CommandRecordingResources, GraphicsExecutionInfo, ImageOwnership, ImageOwnershipLayouts,
-        ImageOwnershipTransfer, ImageQueueOwnershipRelease, NodeIndex, PipelineStageAccessFlags,
-        PreparedStreamRecording, QueueSubmitInfo, RecordSelection, RecordedSubmission,
-        RecordedSubmissionState, RecordingOwnership, ResourceSetSynchronization, Schedule,
+        BufferClaim, BufferQueueOwnershipTransfer, CommandData, CommandRecordingResources,
+        GraphicsExecutionInfo, ImageOwnership, ImageOwnershipLayouts, ImageOwnershipTransfer,
+        ImageQueueOwnershipRelease, NodeIndex, PipelineStageAccessFlags, PreparedStreamRecording,
+        QueueSubmitInfo, RecordSelection, RecordedSubmission, RecordedSubmissionState,
+        RecordingOwnership, ResourceSetSynchronization, Schedule, ScheduleSelection,
         SemaphoreSubmitInfo, Submission, SubresourceAccess, SubresourceRange, fuzz,
     };
 
@@ -10951,6 +10494,15 @@ mod test {
         }
     }
 
+    fn command_with_nodes(nodes: &[usize]) -> CommandData {
+        command_with_accesses(
+            &nodes
+                .iter()
+                .map(|&node| (node, AccessType::TransferRead))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     fn command_with_resource_set_accesses(executions: &[&[usize]]) -> CommandData {
         let execs = executions
             .iter()
@@ -11019,6 +10571,24 @@ mod test {
             .find_map(|(idx, handle, transfers)| (idx == node_idx).then_some((handle, transfers)))
     }
 
+    fn plan_commands(cmds: &[CommandData], selection: ScheduleSelection) -> Schedule {
+        let mut schedule = Schedule::default();
+        let node_count = cmds
+            .iter()
+            .flat_map(CommandData::nodes)
+            .max()
+            .map_or(0, |n| n + 1);
+        let set_count = cmds
+            .iter()
+            .flat_map(CommandData::resource_set_indices)
+            .max()
+            .map_or(0, |s| s.as_usize() + 1);
+        schedule.reset(node_count, set_count);
+        schedule.select(cmds, selection);
+        schedule.reorder_cmds();
+        schedule
+    }
+
     fn sampled_read_barrier(
         previous_access: AccessType,
         next_access: AccessType,
@@ -11039,33 +10609,22 @@ mod test {
         }
     }
 
-    fn schedule_with_access_index(
-        cmds: &[usize],
-        cmds_by_node: &[&[usize]],
-        accessed_nodes_by_cmd: &[&[usize]],
-    ) -> Schedule {
-        Schedule {
-            access_index: CommandAccessIndex {
-                cmds_by_node: cmds_by_node.iter().map(|cmds| cmds.to_vec()).collect(),
-                accessed_nodes_by_cmd: accessed_nodes_by_cmd
-                    .iter()
-                    .map(|nodes| nodes.to_vec())
-                    .collect(),
-                ..Default::default()
-            },
-            cmds: cmds.to_vec(),
-            ..Default::default()
-        }
+    fn schedule_with_nodes(nodes: &[&[usize]]) -> Schedule {
+        let cmds = nodes
+            .iter()
+            .map(|row| command_with_nodes(row))
+            .collect::<Vec<_>>();
+        plan_commands(&cmds, ScheduleSelection::All)
     }
 
     fn simulate_partial_transfer_discovery(
         submission: &mut Submission,
-        schedule: &Schedule,
+        cmd_idx: usize,
         queue_family_index: u32,
         ownership: &mut RecordingOwnership,
     ) {
         submission.track_pending_transfers(
-            schedule,
+            cmd_idx..cmd_idx + 1,
             queue_family_index,
             ownership,
             ResourceSetSynchronization::Enabled,
@@ -11783,8 +11342,7 @@ mod test {
             });
 
         let mut submission = graph.finalize();
-        let mut schedule = vec![0, 1];
-        submission.merge_scheduled_cmds(&mut schedule);
+        submission.merge_scheduled_cmds(&[0, 1]);
 
         let dependencies = Submission::build_subpass_dependencies(
             &submission.graph.cmds[0],
@@ -11847,8 +11405,7 @@ mod test {
             });
 
         let mut submission = graph.finalize();
-        let mut schedule = vec![0, 1];
-        submission.merge_scheduled_cmds(&mut schedule);
+        submission.merge_scheduled_cmds(&[0, 1]);
 
         let dependencies = Submission::build_subpass_dependencies(
             &submission.graph.cmds[0],
@@ -11911,8 +11468,7 @@ mod test {
             });
 
         let mut submission = graph.finalize();
-        let mut schedule = vec![0, 1];
-        submission.merge_scheduled_cmds(&mut schedule);
+        submission.merge_scheduled_cmds(&[0, 1]);
 
         let dependencies = Submission::build_subpass_dependencies(
             &submission.graph.cmds[0],
@@ -11977,8 +11533,7 @@ mod test {
             });
 
         let mut submission = graph.finalize();
-        let mut schedule = vec![0, 1];
-        submission.merge_scheduled_cmds(&mut schedule);
+        submission.merge_scheduled_cmds(&[0, 1]);
 
         let dependencies = Submission::build_subpass_dependencies(
             &submission.graph.cmds[0],
@@ -12012,90 +11567,6 @@ mod test {
         );
 
         Ok(())
-    }
-
-    #[test]
-    fn command_access_index_dedupes_accesses_per_command_and_resets_between_commands() {
-        let cmds = vec![
-            command_with_accesses(&[
-                (0, AccessType::TransferRead),
-                (0, AccessType::TransferWrite),
-                (1, AccessType::TransferRead),
-                (1, AccessType::TransferWrite),
-            ]),
-            command_with_accesses(&[(0, AccessType::TransferRead), (1, AccessType::TransferRead)]),
-        ];
-        let mut access_index = CommandAccessIndex::default();
-
-        access_index.update_from_cmds(&cmds, 2, 0);
-
-        assert_eq!(access_index.cmds_by_node[0], vec![0, 1]);
-        assert_eq!(access_index.cmds_by_node[1], vec![0, 1]);
-        assert_eq!(access_index.accessed_nodes_by_cmd[0], vec![0, 1]);
-        assert_eq!(access_index.accessed_nodes_by_cmd[1], vec![0, 1]);
-    }
-
-    #[test]
-    fn command_access_index_keeps_first_use_order_after_node_aliasing() {
-        let read = AccessType::TransferRead;
-        let mut cmd = command_with_accesses(&[(0, read), (1, read), (2, read)]);
-        cmd.execs[0].accesses.freeze();
-        cmd.remap_nodes(&[2, 1, 2]);
-        cmd.execs
-            .append(&mut command_with_accesses(&[(1, read), (0, read)]).execs);
-        let mut index = CommandAccessIndex::default();
-
-        index.update_from_cmds(&[cmd], 3, 0);
-        assert_eq!(index.accessed_nodes_by_cmd, [vec![2, 1, 0]]);
-        assert_eq!(index.cmds_by_node, [vec![0], vec![0], vec![0]]);
-
-        index.update_from_cmds(&[command_with_accesses(&[(1, read)])], 3, 0);
-        assert_eq!(index.accessed_nodes_by_cmd, [vec![1]]);
-        assert_eq!(index.cmds_by_node, [vec![], vec![0], vec![]]);
-    }
-
-    #[test]
-    fn command_access_index_dedupes_resource_sets_across_executions() {
-        let cmds = [
-            command_with_resource_set_accesses(&[&[0], &[0]]),
-            command_with_resource_set_accesses(&[&[0, 1]]),
-            command_with_resource_set_accesses(&[&[1]]),
-        ];
-        let mut access_index = CommandAccessIndex::default();
-
-        access_index.update_from_cmds(&cmds, 0, 2);
-
-        assert!(access_index.cmds_by_node.is_empty());
-        assert_eq!(access_index.cmds_by_resource_set[0], vec![0, 1]);
-        assert_eq!(access_index.cmds_by_resource_set[1], vec![1, 2]);
-        assert_eq!(
-            access_index.accessed_resource_sets_by_cmd,
-            [
-                vec![ResourceSetIndex::new(0)],
-                vec![ResourceSetIndex::new(0), ResourceSetIndex::new(1)],
-                vec![ResourceSetIndex::new(1)],
-            ]
-        );
-    }
-
-    #[test]
-    fn command_access_index_includes_read_and_write_accesses() {
-        let cmds = vec![
-            command_with_accesses(&[(0, AccessType::TransferRead)]),
-            command_with_accesses(&[(1, AccessType::TransferWrite)]),
-            command_with_accesses(&[(1, AccessType::TransferRead)]),
-            command_with_accesses(&[(1, AccessType::TransferWrite)]),
-        ];
-        let mut access_index = CommandAccessIndex::default();
-
-        access_index.update_from_cmds(&cmds, 2, 0);
-
-        assert_eq!(access_index.cmds_by_node[0], vec![0]);
-        assert_eq!(access_index.cmds_by_node[1], vec![1, 2, 3]);
-        assert_eq!(access_index.accessed_nodes_by_cmd[0], vec![0]);
-        assert_eq!(access_index.accessed_nodes_by_cmd[1], vec![1]);
-        assert_eq!(access_index.accessed_nodes_by_cmd[2], vec![1]);
-        assert_eq!(access_index.accessed_nodes_by_cmd[3], vec![1]);
     }
 
     #[test]
@@ -12300,89 +11771,43 @@ mod test {
 
     #[test]
     fn dependency_selection_dedupes_repeated_read_dependencies() {
-        let access_index = CommandAccessIndex {
-            /*
-            Cmd 1 reads node 0 twice and writes node 1. Dependency selection for node 1 must
-            schedule cmd 0 once, not once per repeated read of node 0.
-            */
-            cmds_by_node: vec![vec![0, 1], vec![1]],
-            accessed_nodes_by_cmd: vec![vec![0], vec![0, 0, 1]],
-            ..Default::default()
-        };
-        let mut schedule = Schedule {
-            access_index,
-            ..Default::default()
-        };
-
-        super::Schedule::schedule_dependency_cmds_before_target_access(1, 1, &mut schedule);
-
+        let mut target = command_with_nodes(&[0]);
+        target.execs.append(&mut command_with_nodes(&[0, 1]).execs);
+        let cmds = [command_with_nodes(&[0]), target];
+        let schedule = plan_commands(&cmds, ScheduleSelection::Dependencies(1));
         assert_eq!(schedule.cmds, vec![0]);
     }
 
     #[test]
     fn dependency_selection_revisits_node_at_later_boundary() {
-        let access_index = CommandAccessIndex {
-            /*
-            A is first discovered through cmd 0, then rediscovered through cmd 2. The later
-            boundary must extend A's selected prefix to include cmd 1.
-
-            cmd 0: A, B
-            cmd 1: A
-            cmd 2: A, C
-            cmd 3: B, C, T
-            */
-            cmds_by_node: vec![vec![0, 1, 2], vec![0, 3], vec![2, 3], vec![3]],
-            accessed_nodes_by_cmd: vec![vec![0, 1], vec![0], vec![0, 2], vec![1, 2, 3]],
-            ..Default::default()
-        };
-        let mut schedule = Schedule {
-            access_index,
-            ..Default::default()
-        };
-
-        super::Schedule::schedule_dependency_cmds_before_target_access(3, 3, &mut schedule);
-
+        // The dependency through command 2 must include the intervening use of node 0.
+        let cmds = [
+            command_with_nodes(&[0, 1]),
+            command_with_nodes(&[0]),
+            command_with_nodes(&[0, 2]),
+            command_with_nodes(&[1, 2, 3]),
+        ];
+        let schedule = plan_commands(&cmds, ScheduleSelection::Dependencies(3));
         assert_eq!(schedule.cmds, vec![0, 1, 2]);
     }
 
     #[test]
     fn dependency_selection_schedules_inputs_to_first_target_access() {
-        let access_index = CommandAccessIndex {
-            /*
-            Node 0 is produced by cmd 0 and then read by cmd 1. Node 1 is the target written by
-            cmd 1, so dependencies(node 1) should include cmd 0 but not cmd 1.
-            */
-            cmds_by_node: vec![vec![0, 1], vec![1]],
-            accessed_nodes_by_cmd: vec![vec![0], vec![0, 1]],
-            ..Default::default()
-        };
-        let mut schedule = Schedule {
-            access_index,
-            ..Default::default()
-        };
-
-        super::Schedule::schedule_dependency_cmds_before_target_access(1, 1, &mut schedule);
-
+        let cmds = [
+            command_with_nodes(&[0]),
+            command_with_nodes(&[0, 1]),
+            command_with_nodes(&[0]),
+        ];
+        let schedule = plan_commands(&cmds, ScheduleSelection::Dependencies(1));
         assert_eq!(schedule.cmds, vec![0]);
     }
 
     #[test]
     fn dependency_selection_schedules_resource_set_prefix() {
-        let resource_set_idx = ResourceSetIndex::new(0);
-        let access_index = CommandAccessIndex {
-            // Cmd 0 first uses the set. Cmd 1 uses the set and accesses the target node.
-            cmds_by_node: vec![vec![1]],
-            accessed_nodes_by_cmd: vec![vec![], vec![0]],
-            cmds_by_resource_set: vec![vec![0, 1]],
-            accessed_resource_sets_by_cmd: vec![vec![resource_set_idx], vec![resource_set_idx]],
-        };
-        let mut schedule = Schedule {
-            access_index,
-            ..Default::default()
-        };
-
-        super::Schedule::schedule_dependency_cmds_before_target_access(0, 1, &mut schedule);
-
+        let mut target = command_with_resource_set_accesses(&[&[0]]);
+        target.execs.append(&mut command_with_nodes(&[0]).execs);
+        let cmds = [command_with_resource_set_accesses(&[&[0]]), target];
+        let schedule = plan_commands(&cmds, ScheduleSelection::Dependencies(1));
         assert_eq!(schedule.cmds, vec![0]);
     }
 
@@ -12421,8 +11846,7 @@ mod test {
             });
 
         let mut submission = graph.finalize();
-        let mut schedule = vec![0, 1];
-        submission.merge_scheduled_cmds(&mut schedule);
+        submission.merge_scheduled_cmds(&[0, 1]);
 
         let dependencies = Submission::build_subpass_dependencies(
             &submission.graph.cmds[0],
@@ -13330,13 +12754,9 @@ mod test {
             .end_cmd();
 
         let mut submission = graph.finalize();
-        let schedule = Schedule {
-            cmds: vec![0],
-            ..Default::default()
-        };
         let mut ownership = RecordingOwnership::default();
         submission.track_pending_transfers(
-            &schedule,
+            0..1,
             3,
             &mut ownership,
             ResourceSetSynchronization::Enabled,
@@ -13358,7 +12778,7 @@ mod test {
 
         submission.pending_image_set_transfers.clear();
         submission.track_pending_transfers(
-            &schedule,
+            0..1,
             3,
             &mut ownership,
             ResourceSetSynchronization::Enabled,
@@ -13401,10 +12821,7 @@ mod test {
         let mut submission = graph.finalize();
         let mut ownership = RecordingOwnership::default();
         submission.track_pending_transfers(
-            &Schedule {
-                cmds: vec![0],
-                ..Default::default()
-            },
+            0..1,
             3,
             &mut ownership,
             ResourceSetSynchronization::Enabled,
@@ -14272,8 +13689,7 @@ mod test {
             });
 
         let mut submission = graph.finalize();
-        let mut schedule = vec![0, 1];
-        submission.merge_scheduled_cmds(&mut schedule);
+        assert_eq!(submission.merge_scheduled_cmds(&[0, 1]), 1);
 
         assert_eq!(submission.graph.cmds.len(), 1);
         assert_eq!(first_execution.has_executed(), Ok(false));
@@ -14375,25 +13791,91 @@ mod test {
     }
 
     #[test]
-    fn node_selection_backwards_matches_real_fixtures() {
+    fn node_selection_follows_transitive_resource_set_prefix() {
+        let mut middle = command_with_resource_set_accesses(&[&[0]]);
+        middle.execs.append(&mut command_with_nodes(&[0]).execs);
+        let cmds = [
+            command_with_resource_set_accesses(&[&[0]]),
+            middle,
+            command_with_nodes(&[0, 1]),
+        ];
+        let schedule = plan_commands(&cmds, ScheduleSelection::Node(1));
+        assert_eq!(schedule.cmds, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn node_selection_matches_forward_dependencies_and_reference_order_on_real_fixtures() {
+        use fixedbitset::FixedBitSet;
+
         let mut schedule = Schedule::default();
         for name in ["graph-1783212230368.bin", "graph-1783212245365.bin"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("res/graph-fixture")
                 .join(name);
-            let graph = Graph::import_fixture(path)
-                .unwrap_or_else(|err| panic!("unable to read {name}: {err}"));
-            let cmd_count = graph.cmds.len();
-            schedule.access_index.update(&graph, cmd_count);
+            let submission = Graph::import_fixture(path)
+                .unwrap_or_else(|err| panic!("unable to read {name}: {err}"))
+                .finalize();
+            let graph = submission.graph();
+            let mut users = vec![Vec::<fuzz::ResourceAccess>::new(); graph.resources.len()];
+            for (cmd_idx, cmd) in graph.cmds.iter().enumerate() {
+                for exec in &cmd.execs {
+                    for (node, accesses) in exec.accesses.iter() {
+                        let write = accesses
+                            .iter()
+                            .any(|access| super::is_write_access(access.access));
+                        if let Some(last) = users[node].last_mut()
+                            && last.cmd_idx == cmd_idx
+                        {
+                            last.write |= write;
+                        } else {
+                            users[node].push(fuzz::ResourceAccess { cmd_idx, write });
+                        }
+                    }
+                }
+            }
+            let order = fuzz::ResourceAccess::reference_reorder(&users, graph.cmds.len());
+            schedule.plan(graph, ScheduleSelection::All);
+            assert_eq!(schedule.cmds, order, "{name}");
 
-            for end_cmd_idx in 0..=cmd_count {
-                for node_idx in 0..graph.resources.len() {
-                    schedule.schedule_required_node_prefixes([(node_idx, end_cmd_idx)]);
-                    let expected = schedule.cmds.clone();
+            // A closed selection keeps every predecessor and therefore its score. Filtering
+            // the reference order gives the expected order even for noncontiguous selections.
+            let expected = |required: &FixedBitSet| {
+                order
+                    .iter()
+                    .copied()
+                    .filter(|&idx| required.contains(idx))
+                    .collect::<Vec<_>>()
+            };
+            let mut prefixes =
+                vec![FixedBitSet::with_capacity(graph.cmds.len()); graph.resources.len()];
+            for end_cmd_idx in 0..=graph.cmds.len() {
+                if end_cmd_idx > 0 {
+                    let idx = end_cmd_idx - 1;
+                    let cmd = &graph.cmds[idx];
+                    let mut required = FixedBitSet::with_capacity(graph.cmds.len());
+                    for node in cmd.nodes() {
+                        required.union_with(&prefixes[node]);
+                    }
+                    schedule.plan(graph, ScheduleSelection::Dependencies(idx));
+                    assert_eq!(schedule.cmds, expected(&required), "{name}: before {idx}");
 
-                    schedule.schedule_node_backwards(node_idx, end_cmd_idx);
+                    // In the forward direction every resource inherits all input prefixes.
+                    required.insert(idx);
+                    for node in cmd.nodes() {
+                        prefixes[node].clone_from(&required);
+                    }
+                }
+
+                for (node_idx, required) in prefixes.iter().enumerate() {
+                    schedule.reset(graph.resources.len(), 0);
+                    schedule.select(
+                        &graph.cmds[..end_cmd_idx],
+                        ScheduleSelection::Node(node_idx),
+                    );
+                    schedule.reorder_cmds();
                     assert_eq!(
-                        schedule.cmds, expected,
+                        schedule.cmds,
+                        expected(required),
                         "{name}: node {node_idx}, end {end_cmd_idx}"
                     );
                 }
@@ -14402,35 +13884,7 @@ mod test {
     }
 
     #[test]
-    fn node_selection_follows_transitive_resource_set_prefix() {
-        let resource_set_idx = ResourceSetIndex::new(0);
-        let access_index = CommandAccessIndex {
-            /*
-            Cmd 0: set S
-            Cmd 1: set S, node A
-            Cmd 2: node A, target T
-            */
-            cmds_by_node: vec![vec![1, 2], vec![2]],
-            accessed_nodes_by_cmd: vec![vec![], vec![0], vec![0, 1]],
-            cmds_by_resource_set: vec![vec![0, 1]],
-            accessed_resource_sets_by_cmd: vec![
-                vec![resource_set_idx],
-                vec![resource_set_idx],
-                vec![],
-            ],
-        };
-        let mut schedule = Schedule {
-            access_index,
-            ..Default::default()
-        };
-
-        schedule.schedule_required_node_prefixes([(1, 3)]);
-
-        assert_eq!(schedule.cmds, vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn node_selection_hint_retrains_after_resource_set_ties_change() {
+    fn node_selection_reuses_scratch_after_resource_set_ties_change() {
         const CMD_COUNT: usize = 32;
         const TARGET_CMD: usize = CMD_COUNT - 1;
         const TARGET_NODE: usize = 3;
@@ -14460,47 +13914,27 @@ mod test {
                 })
                 .collect::<Vec<_>>()
         };
-        let key = super::NodeScheduleKey {
-            node_idx: TARGET_NODE,
-            cmd_count: CMD_COUNT,
-            node_count: 4,
-            resource_set_count: 2,
-        };
-
         let mut schedule = Schedule::default();
-        for (join_nodes, target_set, reordered_start, prefer_reverse) in [
-            ([1, 2], 0, &[1, 4, 2][..], true),
-            ([2, 1], 0, &[1, 2, 4], true),
-            ([2, 1], 1, &[TARGET_CMD], false),
-            ([1, 2], 0, &[1, 4, 2], false),
-            ([1, 2], 0, &[1, 4, 2], true),
-            ([2, 1], 0, &[1, 2, 4], true),
+        for (join_nodes, target_set, reordered_start) in [
+            ([1, 2], 0, &[1, 4, 2][..]),
+            ([2, 1], 0, &[1, 2, 4]),
+            ([2, 1], 1, &[TARGET_CMD]),
+            ([1, 2], 0, &[1, 4, 2]),
         ] {
             let cmds = make_commands(join_nodes, target_set);
-            schedule
-                .access_index
-                .update_from_cmds(&cmds, key.node_count, key.resource_set_count);
+            schedule.reset(4, 2);
+            schedule.select(&cmds, ScheduleSelection::Node(TARGET_NODE));
+            schedule.reorder_cmds();
+            assert!(schedule.cmds.starts_with(reordered_start));
 
-            schedule.schedule_required_node_prefixes([(TARGET_NODE, CMD_COUNT)]);
             let expected = if target_set == 0 {
                 // Ordinary node 0 and resource set 0 are independent.
                 [1, 2].into_iter().chain(4..CMD_COUNT).collect::<Vec<_>>()
             } else {
                 vec![TARGET_CMD]
             };
+            schedule.cmds.sort_unstable();
             assert_eq!(schedule.cmds, expected);
-            schedule.reorder_cmds(CMD_COUNT);
-            assert!(schedule.cmds.starts_with(reordered_start));
-            let expected_reordered = schedule.cmds.clone();
-
-            schedule.schedule_node(TARGET_NODE);
-            assert_eq!(schedule.cmds, expected);
-            schedule.reorder_cmds(CMD_COUNT);
-            assert_eq!(schedule.cmds, expected_reordered);
-            assert_eq!(
-                super::NODE_SCHEDULE_HINTS.with_borrow_mut(|hints| hints.find(key)),
-                Some((target_set == 0, prefer_reverse)),
-            );
         }
     }
 
@@ -14526,9 +13960,7 @@ mod test {
 
         let submission = Submission::new(graph);
         let mut schedule = Schedule::default();
-        schedule.access_index.update(&submission.graph, 4);
-
-        submission.schedule_node_cmds(1, 4, &mut schedule);
+        schedule.plan(submission.graph(), ScheduleSelection::Node(1));
 
         assert_eq!(schedule.cmds, vec![0, 1, 2, 3]);
     }
@@ -14620,24 +14052,8 @@ mod test {
 
         let mut submission = graph.finalize();
         let mut ownership = RecordingOwnership::default();
-        simulate_partial_transfer_discovery(
-            &mut submission,
-            &Schedule {
-                cmds: vec![0],
-                ..Default::default()
-            },
-            3,
-            &mut ownership,
-        );
-        simulate_partial_transfer_discovery(
-            &mut submission,
-            &Schedule {
-                cmds: vec![1],
-                ..Default::default()
-            },
-            3,
-            &mut ownership,
-        );
+        simulate_partial_transfer_discovery(&mut submission, 0, 3, &mut ownership);
+        simulate_partial_transfer_discovery(&mut submission, 1, 3, &mut ownership);
 
         let mut released_ranges = submission
             .queue_ownership_release_groups
@@ -15954,130 +15370,103 @@ mod test {
 
     #[test]
     fn reorder_scheduled_cmds_combines_compressed_nodes_with_set_chain() {
-        let resource_count = 12;
-        let resource_set_idx = ResourceSetIndex::new(0);
-        let mut schedule = Schedule {
-            access_index: CommandAccessIndex {
-                cmds_by_node: vec![vec![0, 1, 2]; resource_count],
-                accessed_nodes_by_cmd: vec![(0..resource_count).collect(); 3],
-                cmds_by_resource_set: vec![vec![0, 1, 2]],
-                accessed_resource_sets_by_cmd: vec![vec![resource_set_idx]; 3],
-            },
-            cmds: vec![0, 1, 2],
-            ..Default::default()
-        };
-
-        schedule.reorder_cmds(3);
-
-        assert_eq!(schedule.predecessor_counts, vec![0, 13, 13]);
-        assert_eq!(schedule.successors[0], vec![1, 1]);
-        assert_eq!(schedule.successors[1], vec![2, 2]);
+        let mut cmd = command_with_nodes(&(0..12).collect::<Vec<_>>());
+        cmd.execs
+            .append(&mut command_with_resource_set_accesses(&[&[0]]).execs);
+        let schedule = plan_commands(&vec![cmd; 3], ScheduleSelection::All);
+        assert_eq!(schedule.cmds, [0, 1, 2]);
+        assert!(
+            schedule
+                .pending
+                .iter()
+                .rev()
+                .map(|cmd| cmd.score)
+                .eq([0, 13, 13])
+        );
+        assert_eq!(schedule.successors.len(), 2);
     }
 
     #[test]
     fn reorder_scheduled_cmds_compares_released_and_waiting_successors() {
-        let mut schedule = schedule_with_access_index(
-            &[0, 1, 2, 3, 4, 5],
-            &[&[0, 2, 3], &[0, 2, 4], &[0, 5], &[0, 5], &[2, 4]],
-            &[&[0, 1, 2, 3], &[], &[0, 1, 4], &[0], &[1, 4], &[2, 3]],
-        );
-        schedule.access_index.cmds_by_node.resize(24, Vec::new());
-
         // Command 2 releases 3 (score 1) and 4 (score 2) while 5 (two identical chains)
         // is waiting. Both 4 and 5 outrank 3, and all three outrank root 1.
-        schedule.reorder_cmds(6);
-
+        let schedule =
+            schedule_with_nodes(&[&[0, 1, 2, 3], &[], &[0, 1, 4], &[0], &[1, 4], &[2, 3]]);
         assert_eq!(schedule.cmds, [0, 2, 4, 5, 3, 1]);
     }
 
     #[test]
     fn reorder_scheduled_cmds_groups_duplicate_resource_chains() {
-        let resource_count = 12;
-        let mut schedule = Schedule {
-            access_index: CommandAccessIndex {
-                cmds_by_node: vec![vec![0, 1, 2]; resource_count],
-                accessed_nodes_by_cmd: vec![(0..resource_count).collect(); 3],
-                ..Default::default()
-            },
-            cmds: vec![0, 1, 2],
-            ..Default::default()
-        };
-
-        schedule.reorder_cmds(3);
-
+        let nodes = (0..12).collect::<Vec<_>>();
+        let schedule = schedule_with_nodes(&[&nodes, &nodes, &nodes]);
         assert_eq!(schedule.cmds, vec![0, 1, 2]);
-        assert_eq!(schedule.predecessor_counts, vec![0, 12, 12]);
-        assert_eq!(schedule.successors[0], vec![1]);
-        assert_eq!(schedule.successors[1], vec![2]);
+        assert!(
+            schedule
+                .pending
+                .iter()
+                .rev()
+                .map(|cmd| cmd.score)
+                .eq([0, 12, 12])
+        );
+        assert_eq!(schedule.successors.len(), 2);
     }
 
     #[test]
     fn reorder_scheduled_cmds_groups_ready_dependency_chain() {
-        let mut schedule = schedule_with_access_index(
-            &[0, 1, 2, 3],
-            &[&[0, 1], &[1, 2], &[1, 3]],
-            &[&[0], &[0, 1, 2], &[1], &[2]],
-        );
-
-        schedule.reorder_cmds(4);
-
+        let schedule = schedule_with_nodes(&[&[0], &[0, 1, 2], &[1], &[2]]);
         assert_eq!(schedule.cmds, vec![0, 1, 2, 3]);
     }
 
     #[test]
     fn reorder_scheduled_cmds_handles_noncontiguous_global_indices() {
-        let mut schedule = schedule_with_access_index(
-            &[1, 3, 5, 7],
-            &[&[1, 5], &[3, 5, 7]],
-            &[&[], &[0], &[], &[1], &[], &[0, 1], &[], &[1]],
-        );
-
-        schedule.reorder_cmds(8);
-
+        let cmds = [&[][..], &[0], &[], &[1], &[], &[0, 1], &[], &[1]].map(command_with_nodes);
+        let schedule = plan_commands(&cmds, ScheduleSelection::Node(1));
         assert_eq!(schedule.cmds, vec![1, 3, 5, 7]);
     }
 
     #[test]
     fn reorder_scheduled_cmds_keeps_disconnected_groups_deterministic() {
-        let mut schedule = schedule_with_access_index(
-            &[0, 1, 2, 3, 4],
-            &[&[0, 1, 2], &[3, 4]],
-            &[&[0], &[0], &[0], &[1], &[1]],
-        );
-
-        schedule.reorder_cmds(5);
-
+        let schedule = schedule_with_nodes(&[&[0], &[0], &[0], &[1], &[1]]);
         assert_eq!(schedule.cmds, vec![0, 1, 2, 3, 4]);
     }
 
     #[test]
     fn reorder_scheduled_cmds_keeps_node_and_set_namespaces_independent() {
-        let resource_set_idx = ResourceSetIndex::new(0);
-        let mut schedule = Schedule {
-            access_index: CommandAccessIndex {
-                cmds_by_node: vec![vec![0, 1, 2]],
-                accessed_nodes_by_cmd: vec![vec![0]; 3],
-                cmds_by_resource_set: vec![vec![0, 1, 2]],
-                accessed_resource_sets_by_cmd: vec![vec![resource_set_idx]; 3],
-            },
-            cmds: vec![0, 1, 2],
-            ..Default::default()
-        };
+        let mut graph = Graph::new();
+        graph.bind_stream_arg_resource(AnyResource::BufferArg(BufferInfo::device_mem(
+            4,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )));
+        let set = ImageSet::new(std::iter::empty::<crate::resource::ImageSetMember>()).unwrap();
+        graph.bind_resource(&set);
+        let mut both = command_with_nodes(&[0]);
+        both.execs
+            .append(&mut command_with_resource_set_accesses(&[&[0]]).execs);
+        graph.cmds = vec![
+            command_with_nodes(&[0]),
+            command_with_resource_set_accesses(&[&[0]]),
+            command_with_nodes(&[0]),
+            both,
+        ];
+        let mut schedule = Schedule::default();
+        schedule.plan(&graph, ScheduleSelection::All);
+        assert_eq!(schedule.cmds, [0, 2, 1, 3]);
+        assert_eq!(schedule.pending[0].score, 2);
 
-        schedule.reorder_cmds(3);
-
-        assert_eq!(schedule.predecessor_counts, vec![0, 2, 2]);
-        assert_eq!(schedule.successors[0], vec![1, 1]);
-        assert_eq!(schedule.successors[1], vec![2, 2]);
+        // A shared set or a shared node forces the original order, even after a mixed plan.
+        for shared in [
+            command_with_resource_set_accesses(&[&[0]]),
+            command_with_nodes(&[0]),
+        ] {
+            graph.cmds.fill(shared);
+            schedule.plan(&graph, ScheduleSelection::All);
+            assert_eq!(schedule.cmds, [0, 1, 2, 3]);
+        }
     }
 
     #[test]
     fn reorder_scheduled_cmds_preserves_both_branches_before_join() {
-        let mut schedule =
-            schedule_with_access_index(&[0, 1, 2], &[&[0, 2], &[1, 2]], &[&[0], &[1], &[0, 1]]);
-
-        schedule.reorder_cmds(3);
-
+        let schedule = schedule_with_nodes(&[&[0], &[1], &[0, 1]]);
         assert_eq!(schedule.cmds, vec![0, 1, 2]);
     }
 
@@ -16123,7 +15512,7 @@ mod test {
     }
 
     #[test]
-    fn reorder_scheduled_cmds_preserves_hazards_from_command_access_index_update() {
+    fn reorder_scheduled_cmds_preserves_hazards_from_command_accesses() {
         let cmds = vec![
             command_with_accesses(&[(0, AccessType::TransferRead)]),
             command_with_accesses(&[(1, AccessType::TransferWrite)]),
@@ -16131,15 +15520,7 @@ mod test {
             command_with_accesses(&[(1, AccessType::TransferWrite)]),
             command_with_accesses(&[(0, AccessType::TransferRead)]),
         ];
-        let mut access_index = CommandAccessIndex::default();
-        access_index.update_from_cmds(&cmds, 2, 0);
-        let mut schedule = Schedule {
-            access_index,
-            cmds: (0..cmds.len()).collect(),
-            ..Default::default()
-        };
-
-        schedule.reorder_cmds(cmds.len());
+        let schedule = plan_commands(&cmds, ScheduleSelection::All);
 
         let position = |cmd_idx| {
             schedule
@@ -16208,17 +15589,13 @@ mod test {
 
     #[test]
     fn reorder_scheduled_cmds_preserves_write_only_order() {
-        let mut schedule = schedule_with_access_index(
-            &[0, 1, 2, 3],
-            /*
-            Resource 0 is written by cmd 0 and read by cmd 3. Resource 1 is written by cmds 1 and
-            2, so their relative order must be preserved even though neither cmd reads it.
-            */
-            &[&[0, 3], &[1, 2]],
-            &[&[0], &[1], &[1], &[0]],
-        );
-
-        schedule.reorder_cmds(4);
+        let cmds = [
+            command_with_accesses(&[(0, AccessType::TransferWrite)]),
+            command_with_accesses(&[(1, AccessType::TransferWrite)]),
+            command_with_accesses(&[(1, AccessType::TransferWrite)]),
+            command_with_accesses(&[(0, AccessType::TransferRead)]),
+        ];
+        let schedule = plan_commands(&cmds, ScheduleSelection::All);
 
         let cmd_1_position = schedule
             .cmds
@@ -16267,51 +15644,30 @@ mod test {
 
     #[test]
     fn reorder_scheduled_cmds_prioritizes_ready_resource_successors() {
-        let mut schedule = schedule_with_access_index(
-            &[0, 1, 2, 3, 4],
-            &[&[0, 1, 3], &[0, 4], &[3]],
-            &[&[0, 1], &[0], &[], &[0, 2], &[1]],
-        );
-
-        schedule.reorder_cmds(5);
-
+        let schedule = schedule_with_nodes(&[&[0, 1], &[0], &[], &[0, 2], &[1]]);
         assert_eq!(schedule.cmds, vec![0, 1, 3, 4, 2]);
     }
 
     #[test]
     fn reorder_scheduled_cmds_ready_ties_use_original_order() {
-        let mut schedule = schedule_with_access_index(
-            &[0, 1, 2, 3, 4, 5],
-            &[&[1, 2], &[1, 4], &[0, 1, 5]],
-            &[&[2], &[0, 1, 2], &[0], &[], &[1], &[2]],
-        );
-
-        schedule.reorder_cmds(6);
-
+        let schedule = schedule_with_nodes(&[&[2], &[0, 1, 2], &[0], &[], &[1], &[2]]);
         assert_eq!(schedule.cmds, vec![0, 1, 2, 4, 5, 3]);
     }
 
     #[test]
     fn reorder_scheduled_cmds_uses_one_resource_set_chain() {
-        let resource_set_idx = ResourceSetIndex::new(0);
-        let mut schedule = Schedule {
-            access_index: CommandAccessIndex {
-                cmds_by_node: vec![],
-                accessed_nodes_by_cmd: vec![vec![]; 4],
-                cmds_by_resource_set: vec![vec![0, 1, 2, 3]],
-                accessed_resource_sets_by_cmd: vec![vec![resource_set_idx]; 4],
-            },
-            cmds: vec![0, 1, 2, 3],
-            ..Default::default()
-        };
-
-        schedule.reorder_cmds(4);
-
+        let cmds = vec![command_with_resource_set_accesses(&[&[0]]); 4];
+        let schedule = plan_commands(&cmds, ScheduleSelection::All);
         assert_eq!(schedule.cmds, vec![0, 1, 2, 3]);
-        assert_eq!(schedule.predecessor_counts, vec![0, 1, 1, 1]);
-        assert_eq!(schedule.successors[0], vec![1]);
-        assert_eq!(schedule.successors[1], vec![2]);
-        assert_eq!(schedule.successors[2], vec![3]);
+        assert!(
+            schedule
+                .pending
+                .iter()
+                .rev()
+                .map(|cmd| cmd.score)
+                .eq([0, 1, 1, 1])
+        );
+        assert_eq!(schedule.successors.len(), 3);
     }
 
     #[test]
@@ -16337,14 +15693,10 @@ mod test {
             .end_cmd();
 
         let mut submission = graph.finalize();
-        let schedule = Schedule {
-            cmds: vec![0],
-            ..Default::default()
-        };
         let mut ownership = RecordingOwnership::default();
 
-        simulate_partial_transfer_discovery(&mut submission, &schedule, 3, &mut ownership);
-        simulate_partial_transfer_discovery(&mut submission, &schedule, 3, &mut ownership);
+        simulate_partial_transfer_discovery(&mut submission, 0, 3, &mut ownership);
+        simulate_partial_transfer_discovery(&mut submission, 0, 3, &mut ownership);
 
         let released_ranges = submission
             .queue_ownership_release_groups
@@ -16384,20 +15736,16 @@ mod test {
             .end_cmd();
 
         let mut submission = graph.finalize();
-        let schedule = Schedule {
-            cmds: vec![0],
-            ..Default::default()
-        };
         let mut ownership = RecordingOwnership::default();
 
-        simulate_partial_transfer_discovery(&mut submission, &schedule, 3, &mut ownership);
+        simulate_partial_transfer_discovery(&mut submission, 0, 3, &mut ownership);
         let first_released_ranges = submission
             .queue_ownership_release_groups
             .iter()
             .flat_map(|group| group.images.iter())
             .map(|release| release.range)
             .collect::<Vec<_>>();
-        simulate_partial_transfer_discovery(&mut submission, &schedule, 3, &mut ownership);
+        simulate_partial_transfer_discovery(&mut submission, 0, 3, &mut ownership);
 
         let released_ranges = submission
             .queue_ownership_release_groups
@@ -16766,6 +16114,94 @@ mod test {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         );
         assert_eq!(barrier.new_layout, vk::ImageLayout::GENERAL);
+    }
+
+    #[test]
+    fn schedule_dedupes_accesses_per_command_and_resets_between_commands() {
+        let cmds = vec![
+            command_with_accesses(&[
+                (0, AccessType::TransferRead),
+                (0, AccessType::TransferWrite),
+                (1, AccessType::TransferRead),
+                (1, AccessType::TransferWrite),
+            ]),
+            command_with_accesses(&[(0, AccessType::TransferRead), (1, AccessType::TransferRead)]),
+        ];
+        let schedule = plan_commands(&cmds, ScheduleSelection::All);
+        assert_eq!(schedule.cmds, [0, 1]);
+        assert_eq!(schedule.pending[0].score, 2);
+        assert_eq!(schedule.successors.len(), 1);
+    }
+
+    #[test]
+    fn schedule_dedupes_remapped_aliases_without_reordering_declarations() {
+        let read = AccessType::TransferRead;
+        let mut cmd = command_with_accesses(&[(0, read), (1, read), (2, read)]);
+        cmd.execs[0].accesses.freeze();
+        cmd.remap_nodes(&[2, 1, 2]);
+        cmd.execs
+            .append(&mut command_with_accesses(&[(1, read), (0, read)]).execs);
+        assert!(cmd.nodes().eq([2, 1, 2, 1, 0]));
+        let cmds = [
+            command_with_nodes(&[0, 1, 2]),
+            cmd,
+            command_with_nodes(&[2]),
+        ];
+        let schedule = plan_commands(&cmds, ScheduleSelection::Node(2));
+        assert_eq!(schedule.cmds, [0, 1, 2]);
+        assert_eq!(schedule.pending[1].score, 3);
+        assert_eq!(schedule.pending[0].score, 1);
+    }
+
+    #[test]
+    fn schedule_dedupes_resource_sets_across_executions() {
+        let cmds = [
+            command_with_resource_set_accesses(&[&[0], &[0]]),
+            command_with_resource_set_accesses(&[&[0, 1]]),
+            command_with_resource_set_accesses(&[&[1]]),
+        ];
+        let schedule = plan_commands(&cmds, ScheduleSelection::All);
+        assert_eq!(schedule.cmds, [0, 1, 2]);
+        assert_eq!(schedule.pending[1].score, 1);
+        assert_eq!(schedule.pending[0].score, 1);
+    }
+
+    #[test]
+    fn schedule_includes_read_and_write_accesses() {
+        let cmds = vec![
+            command_with_accesses(&[(0, AccessType::TransferRead)]),
+            command_with_accesses(&[(1, AccessType::TransferWrite)]),
+            command_with_accesses(&[(1, AccessType::TransferRead)]),
+            command_with_accesses(&[(1, AccessType::TransferWrite)]),
+        ];
+        assert_eq!(plan_commands(&cmds, ScheduleSelection::Node(0)).cmds, [0]);
+        assert_eq!(
+            plan_commands(&cmds, ScheduleSelection::Node(1)).cmds,
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn schedule_packs_one_noninitial_command_without_reordering_the_rest() {
+        let mut graph = Graph::new();
+        for idx in 0..4 {
+            graph.bind_stream_arg_resource(AnyResource::BufferArg(BufferInfo::device_mem(
+                4,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )));
+            graph.cmds.push(command_with_nodes(&[idx]));
+        }
+
+        let mut submission = Submission::new(graph);
+        assert_eq!(submission.schedule_cmds(ScheduleSelection::Node(2)), 1);
+        assert!(
+            submission
+                .graph
+                .cmds
+                .iter()
+                .flat_map(CommandData::nodes)
+                .eq([2, 0, 1, 3])
+        );
     }
 
     #[test]
@@ -18056,6 +17492,9 @@ mod test {
             .record_cmd(|cmd| {
                 cmd.dispatch(1, 1, 1);
             })
+            .record_cmd(|cmd| {
+                cmd.dispatch(1, 1, 1);
+            })
             .end_cmd();
 
         let mut pool = HashPool::new(&device);
@@ -18095,7 +17534,8 @@ mod test {
                 .info
                 .update_after_bind
         );
-        assert_eq!(recording.descriptor_sets[0].len(), 2);
+        assert_eq!(recording.descriptor_sets.len(), 2);
+        assert!(recording.descriptor_sets.iter().all(|sets| sets.len() == 2));
 
         Ok(())
     }
@@ -18212,13 +17652,14 @@ mod test {
         let mut graph = Graph::new();
         for _ in 0..5 {
             graph.write_timestamp();
+            // Finalization must carry the boundary past a discarded empty builder.
+            graph.begin_cmd();
             graph.begin_cmd().record_cmd(|_| {}).end_cmd();
         }
         graph.write_timestamp();
         let mut submission = graph.finalize();
-        let mut schedule = vec![3, 1];
-        submission.merge_scheduled_cmds(&mut schedule);
-        assert_eq!(schedule, [0, 1]);
+        let scheduled_count = submission.merge_scheduled_cmds(&[3, 1]);
+        assert_eq!(scheduled_count, 2);
 
         let slots = submission.graph.timestamp_queries.as_ref().unwrap();
         let prepared = [slots[3].unwrap(), slots[1].unwrap()];
@@ -18244,7 +17685,7 @@ mod test {
         );
         assert!(pending.is_empty());
 
-        submission.remap_timestamp_queries_after_removing_scheduled(schedule.len());
+        submission.remap_timestamp_queries_after_removing_scheduled(scheduled_count);
         let remaining = submission.graph.timestamp_queries.as_ref().unwrap();
         assert_eq!(
             remaining
@@ -18428,10 +17869,7 @@ mod test {
         let mut submission = graph.finalize();
         let mut ownership = RecordingOwnership::default();
         submission.track_pending_transfers(
-            &Schedule {
-                cmds: vec![0],
-                ..Default::default()
-            },
+            0..1,
             3,
             &mut ownership,
             ResourceSetSynchronization::Enabled,
@@ -18515,10 +17953,7 @@ mod test {
         let mut submission = graph.finalize();
         let mut ownership = RecordingOwnership::default();
         submission.track_pending_transfers(
-            &Schedule {
-                cmds: vec![0],
-                ..Default::default()
-            },
+            0..1,
             3,
             &mut ownership,
             ResourceSetSynchronization::Enabled,
@@ -18592,10 +18027,7 @@ mod test {
         let mut submission = graph.finalize();
         let mut ownership = RecordingOwnership::default();
         submission.track_pending_transfers(
-            &Schedule {
-                cmds: vec![0],
-                ..Default::default()
-            },
+            0..1,
             3,
             &mut ownership,
             ResourceSetSynchronization::Enabled,
@@ -18672,10 +18104,6 @@ mod test {
             .aspect_mask(vk::ImageAspectFlags::DEPTH)
             .base_array_layer(1)
             .layer_count(1);
-        let schedule = Schedule {
-            cmds: vec![0],
-            ..Default::default()
-        };
         let track = || {
             let mut graph = Graph::new();
             let buffer_node = graph.bind_resource(Arc::clone(&buffer));
@@ -18690,7 +18118,7 @@ mod test {
             let mut submission = graph.finalize();
             let mut ownership = RecordingOwnership::default();
             submission.track_pending_transfers(
-                &schedule,
+                0..1,
                 family,
                 &mut ownership,
                 ResourceSetSynchronization::Enabled,
@@ -20406,8 +19834,7 @@ mod test {
             }
 
             let mut submission = graph.finalize();
-            let mut schedule = vec![0, 1];
-            submission.merge_scheduled_cmds(&mut schedule);
+            submission.merge_scheduled_cmds(&[0, 1]);
             assert_eq!(
                 submission.graph.cmds.len(),
                 expected_count,

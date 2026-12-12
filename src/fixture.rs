@@ -358,9 +358,21 @@ impl Fixture {
     /// Rebuilds this fixture as a graph with no-op command callbacks.
     #[doc(hidden)]
     pub fn into_graph(self) -> Graph {
+        self.to_graph()
+    }
+
+    /// Returns the number of resources stored by this fixture.
+    #[doc(hidden)]
+    pub fn resource_count(&self) -> usize {
+        self.resources.len()
+    }
+
+    /// Replays the same declarations without including file I/O in graph benchmarks.
+    #[doc(hidden)]
+    pub fn to_graph(&self) -> Graph {
         let mut graph = Graph::new();
 
-        for (expected_idx, resource) in self.resources.into_iter().enumerate() {
+        for (expected_idx, &resource) in self.resources.iter().enumerate() {
             let node_idx = match resource {
                 FixtureResource::AccelerationStructure(info) => {
                     graph.bind_stream_arg_resource(AnyResource::AccelerationStructureArg(info))
@@ -378,10 +390,10 @@ impl Fixture {
             debug_assert_eq!(node_idx, expected_idx);
         }
 
-        for command in self.commands {
+        for command in &self.commands {
             let mut graph_cmd = graph.begin_cmd();
-            for exec in command.execs {
-                for access in exec.accesses {
+            for exec in &command.execs {
+                for access in &exec.accesses {
                     graph_cmd.push_subresource_access_index(
                         access.node_idx,
                         access.subresource,
@@ -396,12 +408,6 @@ impl Fixture {
         }
 
         graph
-    }
-
-    /// Returns the number of resources stored by this fixture.
-    #[doc(hidden)]
-    pub fn resource_count(&self) -> usize {
-        self.resources.len()
     }
 }
 
@@ -552,7 +558,7 @@ impl<'a> FixtureReader<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum FixtureResource {
     AccelerationStructure(AccelerationStructureInfo),
     Buffer(BufferInfo),

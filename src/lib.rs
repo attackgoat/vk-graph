@@ -108,6 +108,7 @@ use std::sync::atomic::AtomicU64;
 
 type CommandFn = Arc<dyn for<'a> Fn(CommandRef<'a>) + Send + Sync>;
 type CommandFnOnce = Box<dyn FnOnce(CommandRef) + Send>;
+type NodeAccesses = SmallVec<[SubresourceAccess; 1]>;
 type NodeIndex = usize;
 
 #[derive(Debug)]
@@ -512,107 +513,6 @@ struct ColorAttachment {
     is_attachment: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ExecutionAttachmentMap {
-    color: Vec<Option<ColorAttachment>>,
-    depth_stencil: Option<DepthStencilAttachment>,
-}
-
-impl ExecutionAttachmentMap {
-    fn color_attachment(&self, attachment_idx: AttachmentIndex) -> Option<&ColorAttachment> {
-        self.color
-            .get(attachment_idx as usize)
-            .and_then(|slot| slot.as_ref())
-    }
-
-    fn color_attachment_mut(
-        &mut self,
-        attachment_idx: AttachmentIndex,
-    ) -> Option<&mut ColorAttachment> {
-        self.color
-            .get_mut(attachment_idx as usize)
-            .and_then(|slot| slot.as_mut())
-    }
-
-    fn color_attachments(&self) -> impl Iterator<Item = (AttachmentIndex, &ColorAttachment)> + '_ {
-        self.color
-            .iter()
-            .enumerate()
-            .filter_map(|(attachment_idx, slot)| {
-                Some((attachment_idx as AttachmentIndex, slot.as_ref()?))
-            })
-    }
-
-    fn depth_stencil_attachment(&self) -> Option<&DepthStencilAttachment> {
-        self.depth_stencil.as_ref()
-    }
-
-    fn depth_stencil_attachment_mut(&mut self) -> Option<&mut DepthStencilAttachment> {
-        self.depth_stencil.as_mut()
-    }
-
-    fn set_color_attachment(
-        &mut self,
-        attachment_idx: AttachmentIndex,
-        attachment: ColorAttachment,
-    ) {
-        let attachment_idx = attachment_idx as usize;
-
-        if self.color.len() <= attachment_idx {
-            self.color.resize(attachment_idx + 1, None);
-        }
-
-        #[cfg(feature = "checked")]
-        {
-            let existing_attachment = self.color[attachment_idx]
-                .as_ref()
-                .map(|&color| color.attachment);
-
-            assert!(
-                Attachment::are_compatible(existing_attachment, Some(attachment.attachment)),
-                "incompatible with existing attachment"
-            );
-        }
-
-        self.color[attachment_idx] = Some(attachment);
-    }
-
-    fn set_depth_stencil_attachment(&mut self, attachment: DepthStencilAttachment) {
-        #[cfg(feature = "checked")]
-        {
-            let existing_attachment = self
-                .depth_stencil
-                .as_ref()
-                .map(|&depth_stencil| depth_stencil.attachment);
-
-            assert!(
-                Attachment::are_compatible(existing_attachment, Some(attachment.attachment)),
-                "incompatible with existing attachment"
-            );
-        }
-
-        self.depth_stencil = Some(attachment);
-    }
-
-    fn remap_nodes(&mut self, node_map: &[NodeIndex]) {
-        for attachment in self.color.iter_mut().flatten() {
-            attachment.attachment.remap_nodes(node_map);
-
-            if let Some(resolve) = &mut attachment.resolve {
-                resolve.attachment.remap_nodes(node_map);
-            }
-        }
-
-        if let Some(attachment) = &mut self.depth_stencil {
-            attachment.attachment.remap_nodes(node_map);
-
-            if let Some(resolve) = &mut attachment.resolve {
-                resolve.attachment.remap_nodes(node_map);
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ColorResolve {
     attachment: Attachment,
@@ -690,6 +590,12 @@ impl CommandData {
         }
     }
 
+    fn nodes(&self) -> impl Iterator<Item = NodeIndex> + '_ {
+        self.execs
+            .iter()
+            .flat_map(|exec| exec.accesses.nodes().iter().copied())
+    }
+
     fn remap_nodes(&mut self, node_map: &[NodeIndex]) {
         for exec in &mut self.execs {
             exec.remap_nodes(node_map);
@@ -700,6 +606,13 @@ impl CommandData {
         for exec in &mut self.execs {
             exec.remap_resource_sets(resource_set_map);
         }
+    }
+
+    fn resource_set_indices(&self) -> impl Iterator<Item = ResourceSetIndex> + '_ {
+        self.execs
+            .iter()
+            .flat_map(|exec| &exec.resource_set_accesses)
+            .map(|access| access.resource_set_idx)
     }
 }
 
@@ -758,125 +671,6 @@ struct DepthStencilResolve {
     dst_attachment_idx: AttachmentIndex,
     depth_mode: Option<ResolveMode>,
     stencil_mode: Option<ResolveMode>,
-}
-
-#[derive(Clone)]
-enum ExecutionAccess {
-    Building(ExecutionAccessBuilder),
-    Frozen(FrozenExecutionAccess),
-}
-
-impl ExecutionAccess {
-    fn contains(&self, node_idx: NodeIndex) -> bool {
-        match self {
-            Self::Building(builder) => builder.lookup.contains_key(&node_idx),
-            Self::Frozen(frozen) => frozen.lookup.contains_key(&node_idx),
-        }
-    }
-
-    fn entries(&self) -> &[NodeAccess] {
-        match self {
-            Self::Building(builder) => &builder.entries,
-            Self::Frozen(frozen) => &frozen.entries,
-        }
-    }
-
-    fn freeze(&mut self) {
-        let Self::Building(builder) = self else {
-            return;
-        };
-
-        let ExecutionAccessBuilder {
-            mut entries,
-            lookup,
-        } = mem::take(builder);
-        // Frozen streams can outlive the builder. Release spare capacity in wide access lists.
-        for entry in &mut entries {
-            entry.accesses.shrink_to_fit();
-        }
-
-        *self = Self::Frozen(FrozenExecutionAccess {
-            entries: entries.into_boxed_slice(),
-            lookup,
-        });
-    }
-
-    fn get_mut(&mut self, node_idx: &NodeIndex) -> Option<&mut [SubresourceAccess]> {
-        let Self::Building(builder) = self else {
-            panic!("execution accesses are frozen")
-        };
-
-        builder
-            .lookup
-            .get(node_idx)
-            .copied()
-            .map(|entry_idx| builder.entries[entry_idx].accesses.as_mut_slice())
-    }
-
-    fn iter(&self) -> impl ExactSizeIterator<Item = (NodeIndex, &[SubresourceAccess])> {
-        self.entries()
-            .iter()
-            .map(|entry| (entry.node_idx, entry.accesses.as_slice()))
-    }
-
-    fn push(&mut self, node_idx: NodeIndex, access: SubresourceAccess) {
-        self.extend(node_idx, std::iter::once(access));
-    }
-
-    fn extend(
-        &mut self,
-        node_idx: NodeIndex,
-        accesses: impl IntoIterator<Item = SubresourceAccess>,
-    ) {
-        let Self::Building(builder) = self else {
-            panic!("execution accesses are frozen")
-        };
-
-        let idx = *builder.lookup.entry(node_idx).or_insert_with(|| {
-            let idx = builder.entries.len();
-            builder.entries.push(NodeAccess {
-                node_idx,
-                accesses: Default::default(),
-            });
-
-            idx
-        });
-        builder.entries[idx].accesses.extend(accesses);
-    }
-
-    fn remap_nodes(&mut self, node_map: &[NodeIndex]) {
-        let (entries, lookup) = match self {
-            Self::Building(builder) => (builder.entries.as_mut_slice(), &mut builder.lookup),
-            Self::Frozen(frozen) => (frozen.entries.as_mut(), &mut frozen.lookup),
-        };
-        for entry in entries.iter_mut() {
-            entry.node_idx = node_map[entry.node_idx];
-        }
-
-        *lookup = entries
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| (entry.node_idx, idx))
-            .collect();
-    }
-}
-
-impl Debug for ExecutionAccess {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.entries().fmt(f)
-    }
-}
-
-impl Default for ExecutionAccess {
-    fn default() -> Self {
-        Self::Building(Default::default())
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct ExecutionAccessBuilder {
-    entries: Vec<NodeAccess>,
-    lookup: HashMap<NodeIndex, usize>,
 }
 
 #[derive(Clone, Default)]
@@ -968,6 +762,272 @@ impl Debug for Execution {
     }
 }
 
+/// Scheduling only needs the node IDs. Keep the subresource declarations in matching slots
+/// so scanning the IDs never has to load a range or follow a spilled access list.
+#[derive(Clone, Default)]
+struct ExecutionAccess {
+    nodes: ExecutionNodes,
+    ranges: ExecutionRanges,
+}
+
+impl ExecutionAccess {
+    fn contains(&self, node_idx: NodeIndex) -> bool {
+        self.nodes.position(node_idx).is_some()
+    }
+
+    fn extend(
+        &mut self,
+        node_idx: NodeIndex,
+        accesses: impl IntoIterator<Item = SubresourceAccess>,
+    ) {
+        let ExecutionRanges::Building(ranges) = &mut self.ranges else {
+            panic!("execution accesses are frozen")
+        };
+
+        let idx = self.nodes.get_or_insert(node_idx);
+        if idx == ranges.len() {
+            ranges.push(NodeAccesses::new());
+        }
+
+        ranges[idx].extend(accesses);
+    }
+
+    fn freeze(&mut self) {
+        let ExecutionRanges::Building(ranges) = &mut self.ranges else {
+            return;
+        };
+
+        // Frozen streams can outlive the builder. Release spare capacity in wide access lists.
+        for accesses in ranges.iter_mut() {
+            accesses.shrink_to_fit();
+        }
+
+        if let ExecutionNodes::Indexed { nodes, .. } = &mut self.nodes {
+            nodes.shrink_to_fit();
+        }
+
+        self.ranges = ExecutionRanges::Frozen(mem::take(ranges).into_boxed_slice());
+    }
+
+    fn get_mut(&mut self, node_idx: &NodeIndex) -> Option<&mut [SubresourceAccess]> {
+        let ExecutionRanges::Building(ranges) = &mut self.ranges else {
+            panic!("execution accesses are frozen")
+        };
+
+        let idx = self.nodes.position(*node_idx)?;
+        Some(&mut ranges[idx])
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = (NodeIndex, &[SubresourceAccess])> {
+        let ranges: &[NodeAccesses] = match &self.ranges {
+            ExecutionRanges::Building(ranges) => ranges,
+            ExecutionRanges::Frozen(ranges) => ranges,
+        };
+        debug_assert_eq!(self.nodes().len(), ranges.len());
+        self.nodes()
+            .iter()
+            .copied()
+            .zip(ranges.iter().map(SmallVec::as_slice))
+    }
+
+    fn nodes(&self) -> &[NodeIndex] {
+        match &self.nodes {
+            ExecutionNodes::Inline { nodes, len } => &nodes[..*len],
+            ExecutionNodes::Indexed { nodes, .. } => nodes,
+        }
+    }
+
+    fn push(&mut self, node_idx: NodeIndex, access: SubresourceAccess) {
+        self.extend(node_idx, std::iter::once(access));
+    }
+
+    fn remap_nodes(&mut self, node_map: &[NodeIndex]) {
+        // Aliases keep their original slots and range order, even when IDs become equal.
+        let nodes: &mut [NodeIndex] = match &mut self.nodes {
+            ExecutionNodes::Inline { nodes, len } => &mut nodes[..*len],
+            ExecutionNodes::Indexed { nodes, .. } => nodes,
+        };
+        for node in nodes {
+            *node = node_map[*node];
+        }
+
+        if let ExecutionNodes::Indexed { nodes, lookup } = &mut self.nodes {
+            lookup.clear();
+            lookup.extend(nodes.iter().copied().zip(0..));
+        }
+    }
+}
+
+impl Debug for ExecutionAccess {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExecutionAttachmentMap {
+    color: Vec<Option<ColorAttachment>>,
+    depth_stencil: Option<DepthStencilAttachment>,
+}
+
+impl ExecutionAttachmentMap {
+    fn color_attachment(&self, attachment_idx: AttachmentIndex) -> Option<&ColorAttachment> {
+        self.color
+            .get(attachment_idx as usize)
+            .and_then(|slot| slot.as_ref())
+    }
+
+    fn color_attachment_mut(
+        &mut self,
+        attachment_idx: AttachmentIndex,
+    ) -> Option<&mut ColorAttachment> {
+        self.color
+            .get_mut(attachment_idx as usize)
+            .and_then(|slot| slot.as_mut())
+    }
+
+    fn color_attachments(&self) -> impl Iterator<Item = (AttachmentIndex, &ColorAttachment)> + '_ {
+        self.color
+            .iter()
+            .enumerate()
+            .filter_map(|(attachment_idx, slot)| {
+                Some((attachment_idx as AttachmentIndex, slot.as_ref()?))
+            })
+    }
+
+    fn depth_stencil_attachment(&self) -> Option<&DepthStencilAttachment> {
+        self.depth_stencil.as_ref()
+    }
+
+    fn depth_stencil_attachment_mut(&mut self) -> Option<&mut DepthStencilAttachment> {
+        self.depth_stencil.as_mut()
+    }
+
+    fn remap_nodes(&mut self, node_map: &[NodeIndex]) {
+        for attachment in self.color.iter_mut().flatten() {
+            attachment.attachment.remap_nodes(node_map);
+
+            if let Some(resolve) = &mut attachment.resolve {
+                resolve.attachment.remap_nodes(node_map);
+            }
+        }
+
+        if let Some(attachment) = &mut self.depth_stencil {
+            attachment.attachment.remap_nodes(node_map);
+
+            if let Some(resolve) = &mut attachment.resolve {
+                resolve.attachment.remap_nodes(node_map);
+            }
+        }
+    }
+
+    fn set_color_attachment(
+        &mut self,
+        attachment_idx: AttachmentIndex,
+        attachment: ColorAttachment,
+    ) {
+        let attachment_idx = attachment_idx as usize;
+
+        if self.color.len() <= attachment_idx {
+            self.color.resize(attachment_idx + 1, None);
+        }
+
+        #[cfg(feature = "checked")]
+        {
+            let existing_attachment = self.color[attachment_idx]
+                .as_ref()
+                .map(|&color| color.attachment);
+
+            assert!(
+                Attachment::are_compatible(existing_attachment, Some(attachment.attachment)),
+                "incompatible with existing attachment"
+            );
+        }
+
+        self.color[attachment_idx] = Some(attachment);
+    }
+
+    fn set_depth_stencil_attachment(&mut self, attachment: DepthStencilAttachment) {
+        #[cfg(feature = "checked")]
+        {
+            let existing_attachment = self
+                .depth_stencil
+                .as_ref()
+                .map(|&depth_stencil| depth_stencil.attachment);
+
+            assert!(
+                Attachment::are_compatible(existing_attachment, Some(attachment.attachment)),
+                "incompatible with existing attachment"
+            );
+        }
+
+        self.depth_stencil = Some(attachment);
+    }
+}
+
+/// Eight IDs and a length fit in the space of the wide representation on 64-bit targets.
+#[derive(Clone)]
+enum ExecutionNodes {
+    Indexed {
+        lookup: HashMap<NodeIndex, usize>,
+        nodes: Vec<NodeIndex>,
+    },
+    Inline {
+        len: usize,
+        nodes: [NodeIndex; 8],
+    },
+}
+
+impl ExecutionNodes {
+    fn get_or_insert(&mut self, node_idx: NodeIndex) -> usize {
+        match self {
+            Self::Inline { nodes, len } => {
+                // Like the indexed lookup, use the last declaration after an aliased remap.
+                if let Some(idx) = nodes[..*len].iter().rposition(|&node| node == node_idx) {
+                    return idx;
+                }
+
+                let idx = *len;
+                if idx < nodes.len() {
+                    nodes[idx] = node_idx;
+                    *len += 1;
+                    return idx;
+                }
+
+                let mut ids = Vec::with_capacity(nodes.len() * 2);
+                ids.extend_from_slice(nodes);
+                ids.push(node_idx);
+                *self = Self::Indexed {
+                    lookup: ids.iter().copied().zip(0..).collect(),
+                    nodes: ids,
+                };
+                idx
+            }
+            Self::Indexed { nodes, lookup } => *lookup.entry(node_idx).or_insert_with(|| {
+                let idx = nodes.len();
+                nodes.push(node_idx);
+                idx
+            }),
+        }
+    }
+
+    fn position(&self, node_idx: NodeIndex) -> Option<usize> {
+        match self {
+            Self::Inline { nodes, len } => nodes[..*len].iter().rposition(|&node| node == node_idx),
+            Self::Indexed { lookup, .. } => lookup.get(&node_idx).copied(),
+        }
+    }
+}
+
+impl Default for ExecutionNodes {
+    fn default() -> Self {
+        Self::Inline {
+            nodes: Default::default(),
+            len: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ExecutionPipeline {
     Compute(ComputePipeline),
@@ -1037,10 +1097,16 @@ impl ExecutionPipeline {
     }
 }
 
-#[derive(Clone, Debug)]
-struct FrozenExecutionAccess {
-    entries: Box<[NodeAccess]>,
-    lookup: HashMap<NodeIndex, usize>,
+#[derive(Clone)]
+enum ExecutionRanges {
+    Building(Vec<NodeAccesses>),
+    Frozen(Box<[NodeAccesses]>),
+}
+
+impl Default for ExecutionRanges {
+    fn default() -> Self {
+        Self::Building(Vec::new())
+    }
 }
 
 /// A composable graph of Vulkan command buffer operations.
@@ -1584,6 +1650,63 @@ impl Graph {
             .end_cmd()
     }
 
+    /// Finalizes the graph and provides an object with functions for submitting the resulting
+    /// commands.
+    ///
+    /// # Panics
+    ///
+    /// With the `checked` feature enabled, panics if a member of an accessed resource set is also
+    /// accessed through an ordinary node or if accessed sets contain incompatible wrappers for the
+    /// same native resource.
+    #[profiling::function]
+    pub fn finalize(mut self) -> Submission {
+        fn finish_cmd(cmd: &mut CommandData) -> bool {
+            // A command may end with declarations that never received a callback.
+            if cmd.expect_last_exec().func.is_none() {
+                cmd.execs.pop();
+            }
+
+            for exec in &mut cmd.execs {
+                exec.accesses.freeze();
+            }
+
+            !cmd.execs.is_empty()
+        }
+
+        if let Some(timestamp_queries) = &mut self.timestamp_queries {
+            thread_local! {
+                static QUERY_REMAP: RefCell<Vec<usize>> = Default::default();
+            }
+
+            QUERY_REMAP.with_borrow_mut(|remap| {
+                remap.clear();
+                remap.reserve(self.cmds.len() + 1);
+                let mut new_cmd_idx = 0;
+                self.cmds.retain_mut(|cmd| {
+                    remap.push(new_cmd_idx);
+                    let keep = finish_cmd(cmd);
+                    new_cmd_idx += usize::from(keep);
+                    keep
+                });
+                remap.push(new_cmd_idx);
+                for query in timestamp_queries.iter_mut().flatten() {
+                    query.command_idx = remap[query.command_idx];
+                }
+            });
+        } else {
+            self.cmds.retain_mut(finish_cmd);
+        }
+
+        #[cfg(feature = "checked")]
+        self.assert_resource_set_members_are_not_accessed_directly();
+
+        if let Some(timestamp_queries) = &self.timestamp_queries {
+            stat::sample_timestamp_queries_len(timestamp_queries.iter().flatten().count());
+        }
+
+        Submission::new(self)
+    }
+
     /// Returns the index of the first command which accesses a given node.
     #[profiling::function]
     fn first_node_access_pass_index(&self, resource_node: impl Node) -> Option<usize> {
@@ -1600,69 +1723,6 @@ impl Graph {
         }
 
         None
-    }
-
-    /// Finalizes the graph and provides an object with functions for submitting the resulting
-    /// commands.
-    ///
-    /// # Panics
-    ///
-    /// With the `checked` feature enabled, panics if a member of an accessed resource set is also
-    /// accessed through an ordinary node or if accessed sets contain incompatible wrappers for the
-    /// same native resource.
-    #[profiling::function]
-    pub fn finalize(mut self) -> Submission {
-        thread_local! {
-            static TLS: RefCell<Vec<usize>> = Default::default();
-        }
-
-        TLS.with_borrow_mut(|tls| {
-            let old_cmd_len = self.cmds.len();
-
-            tls.clear();
-            tls.resize(old_cmd_len + 1, 0);
-
-            let mut old_cmd_idx = 0;
-            let mut new_cmd_idx = 0;
-
-            self.cmds.retain_mut(|cmd| {
-                tls[old_cmd_idx] = new_cmd_idx;
-                old_cmd_idx += 1;
-
-                // The final execution of each command has no function.
-                debug_assert!(cmd.expect_last_exec().func.is_none());
-
-                cmd.execs.pop();
-
-                for exec in &mut cmd.execs {
-                    exec.accesses.freeze();
-                }
-
-                if cmd.execs.is_empty() {
-                    false
-                } else {
-                    new_cmd_idx += 1;
-                    true
-                }
-            });
-
-            tls[old_cmd_len] = new_cmd_idx;
-
-            if let Some(timestamp_queries) = &mut self.timestamp_queries {
-                for query in timestamp_queries.iter_mut().flatten() {
-                    query.command_idx = tls[query.command_idx];
-                }
-            }
-        });
-
-        #[cfg(feature = "checked")]
-        self.assert_resource_set_members_are_not_accessed_directly();
-
-        if let Some(timestamp_queries) = &self.timestamp_queries {
-            stat::sample_timestamp_queries_len(timestamp_queries.iter().flatten().count());
-        }
-
-        Submission::new(self)
     }
 
     #[cfg(feature = "checked")]
@@ -1993,13 +2053,6 @@ pub trait Node: private::NodeSealed {
 
     #[doc(hidden)]
     fn index(&self) -> usize;
-}
-
-#[derive(Clone, Debug)]
-struct NodeAccess {
-    node_idx: NodeIndex,
-    // The common single declaration stays inline from command construction through recording.
-    accesses: SmallVec<[SubresourceAccess; 1]>,
 }
 
 mod private {
@@ -2607,6 +2660,50 @@ mod test {
         let error = DriverError::from(CommandExecutionAbandoned);
 
         assert!(matches!(error, DriverError::InvalidData));
+    }
+
+    #[test]
+    fn wide_accesses_keep_slots_across_promotion_and_aliased_stream_remaps() {
+        use super::{
+            ExecutionAccess, SubresourceAccess, cmd::SubresourceRange, driver::sync::AccessType,
+        };
+
+        let mut accesses = ExecutionAccess::default();
+        let order = [12, 1, 9, 3, 5, 7, 4, 2, 11, 6];
+        for node in order.into_iter().chain([12, 11]) {
+            accesses.push(
+                node,
+                SubresourceAccess {
+                    access: AccessType::TransferRead,
+                    subresource: SubresourceRange::Buffer((0..node as u64).into()),
+                },
+            );
+        }
+        accesses.get_mut(&12).unwrap()[1].access = AccessType::TransferWrite;
+        accesses.freeze();
+
+        let mut rebound = accesses.clone();
+        let map = (0..=12).map(|node| 20 + node % 3).collect::<Vec<_>>();
+        rebound.remap_nodes(&map);
+        rebound.freeze();
+        assert_eq!(accesses.nodes(), order);
+        assert!(rebound.contains(20) && rebound.contains(21) && rebound.contains(22));
+        assert!(!rebound.contains(12));
+        assert_eq!(rebound.iter().len(), order.len());
+        for ((node, ranges), original) in rebound.iter().zip(order) {
+            assert_eq!(node, map[original]);
+            assert_eq!(
+                ranges.len(),
+                if matches!(original, 11 | 12) { 2 } else { 1 }
+            );
+            assert!(
+                matches!(ranges[0].subresource, SubresourceRange::Buffer(r) if r.end == original as u64)
+            );
+        }
+        assert_eq!(
+            rebound.iter().next().unwrap().1[1].access,
+            AccessType::TransferWrite
+        );
     }
 
     mod integration {

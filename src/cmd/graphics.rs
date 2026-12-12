@@ -342,8 +342,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
     /// Mutable-borrow form of [`Self::depth_stencil`].
     pub fn set_depth_stencil(&mut self, depth_stencil: impl Into<DepthStencilInfo>) -> &mut Self {
         let depth_stencil = depth_stencil.into();
-        let cmd = self.cmd.cmd_mut();
-        let exec = cmd.expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         assert!(exec.depth_stencil.is_none());
 
@@ -448,8 +447,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
 
     /// Mutable-borrow form of [`Self::multiview`].
     pub fn set_multiview(&mut self, view_mask: u32, correlated_view_mask: u32) -> &mut Self {
-        let cmd = self.cmd.cmd_mut();
-        let exec = cmd.expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         exec.correlated_view_mask = correlated_view_mask;
         exec.view_mask = view_mask;
@@ -459,7 +457,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
 
     /// Mutable-borrow form of [`Self::render_area`].
     pub fn set_render_area(&mut self, area: vk::Rect2D) -> &mut Self {
-        self.cmd.cmd_mut().expect_last_exec_mut().render_area = Some(area);
+        self.cmd.pending_exec().render_area = Some(area);
         self
     }
 }
@@ -482,7 +480,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         load: LoadOp<[f32; 4]>,
     ) {
         let is_input = self.is_input_attachment(attachment_idx);
-        let exec = self.cmd.cmd_mut().expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         if let Some(state) = exec.attachments.color_attachment_mut(attachment_idx) {
             #[cfg(feature = "checked")]
@@ -515,7 +513,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         attachment: Attachment,
         load: LoadOp<vk::ClearDepthStencilValue>,
     ) {
-        let exec = self.cmd.cmd_mut().expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         if let Some(state) = exec.attachments.depth_stencil_attachment_mut() {
             #[cfg(feature = "checked")]
@@ -541,7 +539,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
 
     fn set_color_store(&mut self, attachment_idx: AttachmentIndex, attachment: Attachment) {
         let is_input = self.is_input_attachment(attachment_idx);
-        let exec = self.cmd.cmd_mut().expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         if let Some(state) = exec.attachments.color_attachment_mut(attachment_idx) {
             #[cfg(feature = "checked")]
@@ -570,7 +568,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
     }
 
     fn set_depth_stencil_store(&mut self, attachment: Attachment) {
-        let exec = self.cmd.cmd_mut().expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         if let Some(state) = exec.attachments.depth_stencil_attachment_mut() {
             #[cfg(feature = "checked")]
@@ -601,7 +599,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         attachment: Attachment,
     ) {
         let is_input = self.is_input_attachment(dst_attachment_idx);
-        let exec = self.cmd.cmd_mut().expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         if let Some(state) = exec.attachments.color_attachment_mut(dst_attachment_idx) {
             state.resolve = Some(ColorResolve {
@@ -634,7 +632,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         depth_mode: Option<ResolveMode>,
         stencil_mode: Option<ResolveMode>,
     ) {
-        let exec = self.cmd.cmd_mut().expect_last_exec_mut();
+        let exec = self.cmd.pending_exec();
 
         if let Some(state) = exec.attachments.depth_stencil_attachment_mut() {
             state.resolve = Some(DepthStencilResolve {
@@ -750,13 +748,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         let mut image_access = AccessType::ColorAttachmentWrite;
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
@@ -828,13 +820,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         };
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
@@ -917,13 +903,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         let mut image_access = AccessType::ColorAttachmentRead;
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
@@ -975,13 +955,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         let mut image_access = AccessType::DepthStencilAttachmentRead;
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
@@ -1042,13 +1016,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         let mut image_access = AccessType::ColorAttachmentWrite;
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
@@ -1115,13 +1083,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         };
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
@@ -1205,13 +1167,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         let mut image_access = AccessType::ColorAttachmentWrite;
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
@@ -1286,13 +1242,7 @@ impl PipelineCommand<'_, GraphicsPipeline> {
         };
         let image_range = image_view_info.into();
 
-        if let Some(accesses) = self
-            .cmd
-            .cmd_mut()
-            .expect_last_exec_mut()
-            .accesses
-            .get_mut(&node_idx)
-        {
+        if let Some(accesses) = self.cmd.pending_exec().accesses.get_mut(&node_idx) {
             for SubresourceAccess {
                 access,
                 subresource,
