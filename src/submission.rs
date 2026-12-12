@@ -91,7 +91,7 @@ use super::GraphId;
 use std::hint::unreachable_unchecked;
 
 thread_local! {
-    static RENDER_PASS_MERGE_REJECTIONS: RefCell<BranchHints<(usize, usize), AttachmentIndex>> =
+    static RENDER_PASS_MERGE_REJECTIONS: RefCell<BranchHints<(usize, usize), RenderPassMergeConflict>> =
         const { RefCell::new(BranchHints::empty()) };
     static SUBMIT: RefCell<SubmitScratch> = Default::default();
     static SUBPASS_DEPENDENCY: RefCell<SubpassDependencyScratch> = Default::default();
@@ -2086,13 +2086,13 @@ impl RenderPassMergeAttachments {
                 if state.is_attachment
                     && !Self::assign(&mut self.depth_stencil, state.attachment, layers)
                 {
-                    return Err(RenderPassMergeConflict::Other);
+                    return Err(RenderPassMergeConflict::DepthStencil);
                 }
 
                 if let Some(resolve) = state.resolve
                     && !Self::assign(&mut self.depth_stencil_resolve, resolve.attachment, layers)
                 {
-                    return Err(RenderPassMergeConflict::Other);
+                    return Err(RenderPassMergeConflict::DepthStencilResolve);
                 }
             }
         }
@@ -2105,27 +2105,37 @@ impl RenderPassMergeAttachments {
         layers.is_none_or(|layers| layers == attachment.array_layer_count)
             && Submission::attachments_are_exact(*slot.get_or_insert(attachment), attachment)
     }
-
-    fn color_slot_conflicts(
-        first: &crate::Execution,
-        next: &crate::Execution,
-        slot: AttachmentIndex,
-    ) -> bool {
-        match (
-            first.attachments.color_attachment(slot),
-            next.attachments.color_attachment(slot),
-        ) {
-            (Some(first), Some(next)) => {
-                !Submission::attachments_are_exact(first.attachment, next.attachment)
-            }
-            _ => false,
-        }
-    }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RenderPassMergeConflict {
     ColorSlot(AttachmentIndex),
+    DepthStencil,
+    DepthStencilResolve,
     Other,
+}
+
+impl RenderPassMergeConflict {
+    fn attachment(self, exec: &crate::Execution) -> Option<Attachment> {
+        let attachments = &exec.attachments;
+        match self {
+            Self::ColorSlot(slot) => Some(attachments.color_attachment(slot)?.attachment),
+            Self::DepthStencil => attachments
+                .depth_stencil_attachment()
+                .filter(|state| state.is_attachment)
+                .map(|state| state.attachment),
+            Self::DepthStencilResolve => {
+                Some(attachments.depth_stencil_attachment()?.resolve?.attachment)
+            }
+            Self::Other => None,
+        }
+    }
+
+    fn conflicts(self, first: &crate::Execution, next: &crate::Execution) -> bool {
+        self.attachment(first)
+            .zip(self.attachment(next))
+            .is_some_and(|(lhs, rhs)| !Submission::attachments_are_exact(lhs, rhs))
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2159,8 +2169,13 @@ impl Schedule {
     fn plan(&mut self, graph: &Graph, selection: ScheduleSelection) {
         if matches!(selection, ScheduleSelection::All)
             && self.try_original_order(
-                graph.cmds.len(),
-                graph.cmds.iter().map(|cmd| cmd.nodes().next()),
+                graph.cmds.iter().map(|cmd| {
+                    cmd.execs
+                        .iter()
+                        .map(|exec| exec.accesses.nodes())
+                        .find(|nodes| !nodes.is_empty())
+                        .unwrap_or_default()
+                }),
                 graph
                     .cmds
                     .iter()
@@ -2311,12 +2326,11 @@ impl Schedule {
         }
     }
 
-    /// A resource shared by every command forces the original order. Probe just the first
-    /// declaration in each namespace so a shared array need not be traversed in full.
-    fn try_original_order(
+    /// A resource shared by every command forces the original order. Check the first
+    /// declaration in each namespace before looking for a shared array after other inputs.
+    fn try_original_order<'a>(
         &mut self,
-        count: usize,
-        nodes: impl Iterator<Item = Option<NodeIndex>>,
+        nodes: impl DoubleEndedIterator<Item = &'a [NodeIndex]> + ExactSizeIterator + Clone,
         sets: impl Iterator<Item = Option<ResourceSetIndex>>,
     ) -> bool {
         fn shared<T: Eq>(mut ids: impl Iterator<Item = Option<T>>) -> bool {
@@ -2326,13 +2340,68 @@ impl Schedule {
             ids.all(|id| id.is_some_and(|id| id == first))
         }
 
-        if count >= 3 && !shared(nodes) && !shared(sets) {
+        let count = nodes.len();
+        if count >= 3
+            && !shared(nodes.clone().map(|ids| ids.first().copied()))
+            && !shared(sets)
+            && !Self::shared_node_slot(nodes)
+        {
             return false;
         }
 
         self.cmds.clear();
         self.cmds.extend(0..count);
         true
+    }
+
+    fn shared_node_slot<'a>(
+        mut nodes: impl DoubleEndedIterator<Item = &'a [NodeIndex]> + ExactSizeIterator,
+    ) -> bool {
+        thread_local! {
+            static SLOTS: RefCell<BranchHints<(usize, usize), usize>> =
+                const { RefCell::new(BranchHints::empty()) };
+        }
+
+        // The lookup and a failed probe can cost more than linking short access lists.
+        const MIN_HINTED_NODES: usize = 64;
+        const WINDOW: usize = 8;
+        let count = nodes.len();
+        let first = nodes.next().unwrap_or_default();
+        if first.len() < MIN_HINTED_NODES {
+            return false;
+        }
+
+        let last = nodes.next_back().unwrap_or_default();
+        let width = first.len().min(last.len());
+        if width < MIN_HINTED_NODES {
+            return false;
+        }
+
+        // A hit starts at the previously shared slot. On a miss, search a bounded window
+        // of the end commands and verify at most one candidate across the middle.
+        let key = (count, width);
+        SLOTS.with_borrow_mut(|hints| {
+            let previous = hints.find(key);
+            let start = previous.map_or(1, |(slot, _)| slot);
+            let end = (start + WINDOW).min(width);
+            let next = if let Some(slot) = (start..end).find(|&slot| first[slot] == last[slot]) {
+                // Only current, remapped IDs prove the chain. A shorter command breaks it.
+                if nodes.all(|ids| ids.get(slot) == Some(&first[slot])) {
+                    if previous != Some((slot, true)) {
+                        hints.remember(key, slot, true);
+                    }
+
+                    return true;
+                }
+
+                slot + 1
+            } else {
+                end
+            };
+
+            hints.remember(key, if next == width { 1 } else { next }, false);
+            false
+        })
     }
 }
 
@@ -4567,19 +4636,30 @@ impl Submission {
             next_exec.attachments.color.len(),
         );
         let shared_color_slots = hint_key.0.min(hint_key.1);
-        let conflicting_slot = match shared_color_slots {
-            0 => None,
-            1 => Some(0),
-            _ => RENDER_PASS_MERGE_REJECTIONS
-                .with_borrow_mut(|hints| hints.find(hint_key))
-                .and_then(|(slot, prefer_fast)| prefer_fast.then_some(slot)),
-        };
 
-        // If the first command fits, it fixes the view of every occupied color slot.
+        // If the first command fits, it fixes the view of every occupied framebuffer slot.
         // A different view at the same slot in the next execution must end the group.
-        if conflicting_slot.is_some_and(|slot| {
-            RenderPassMergeAttachments::color_slot_conflicts(first_exec, next_exec, slot)
-        }) {
+        if shared_color_slots == 1
+            && RenderPassMergeConflict::ColorSlot(0).conflicts(first_exec, next_exec)
+        {
+            return 0;
+        }
+
+        // With at most one color slot already checked, a lone depth slot needs no TLS.
+        let shared_depth = first_exec
+            .attachments
+            .depth_stencil_attachment()
+            .zip(next_exec.attachments.depth_stencil_attachment());
+        let use_hints = shared_color_slots > 1
+            || shared_depth.is_some_and(|(a, b)| a.resolve.is_some() && b.resolve.is_some());
+        let conflict = if use_hints {
+            RENDER_PASS_MERGE_REJECTIONS
+                .with_borrow_mut(|hints| hints.find(hint_key))
+                .and_then(|(conflict, prefer_fast)| prefer_fast.then_some(conflict))
+        } else {
+            shared_depth.map(|_| RenderPassMergeConflict::DepthStencil)
+        };
+        if conflict.is_some_and(|conflict| conflict.conflicts(first_exec, next_exec)) {
             return 0;
         }
 
@@ -4624,13 +4704,9 @@ impl Submission {
             if let Err(conflict) = attachments.append(other, multiview, layers) {
                 // Only learn from the adjacent command, and only if the first executions
                 // themselves would reproduce the conflict.
-                if shared_color_slots > 1
-                    && count == 0
-                    && let RenderPassMergeConflict::ColorSlot(slot) = conflict
-                    && RenderPassMergeAttachments::color_slot_conflicts(first_exec, next_exec, slot)
-                {
+                if use_hints && count == 0 && conflict.conflicts(first_exec, next_exec) {
                     RENDER_PASS_MERGE_REJECTIONS
-                        .with_borrow_mut(|hints| hints.remember(hint_key, slot, true));
+                        .with_borrow_mut(|hints| hints.remember(hint_key, conflict, true));
                 }
                 break;
             }
@@ -8634,8 +8710,7 @@ pub mod bench {
         /// Reorders one set of declarations and returns a checksum of the recording order.
         pub fn reorder_once(&mut self) -> u64 {
             if !self.schedule.try_original_order(
-                self.cmd_count(),
-                self.nodes_by_cmd.iter().map(|nodes| nodes.first().copied()),
+                self.nodes_by_cmd.iter().map(Vec::as_slice),
                 self.sets_by_cmd.iter().map(|sets| sets.first().copied()),
             ) {
                 self.schedule
@@ -8712,17 +8787,41 @@ pub mod bench {
 
         /// Builds a finalized graph with the same declarations as the synthetic reorder case.
         pub fn synthetic(spec: ReorderBenchSpec) -> Submission {
+            let harness = ReorderBenchHarness::new(spec);
+            Self::from_nodes(spec.resource_count, harness.nodes_by_cmd)
+        }
+
+        /// Each command declares its own inputs before a common array of resources.
+        pub fn shared_array(
+            cmd_count: usize,
+            private_count: usize,
+            shared_count: usize,
+        ) -> Submission {
+            let shared_start = cmd_count * private_count;
+            let resource_count = shared_start + shared_count;
+            let nodes_by_cmd = (0..cmd_count).map(|idx| {
+                let start = idx * private_count;
+                (start..start + private_count)
+                    .chain(shared_start..resource_count)
+                    .collect()
+            });
+            Self::from_nodes(resource_count, nodes_by_cmd)
+        }
+
+        fn from_nodes(
+            resource_count: usize,
+            nodes_by_cmd: impl IntoIterator<Item = Vec<usize>>,
+        ) -> Submission {
             use crate::{AnyResource, cmd::SubresourceRange, driver::buffer::BufferInfo};
 
-            let harness = ReorderBenchHarness::new(spec);
             let mut graph = Graph::new();
-            for _ in 0..spec.resource_count {
+            for _ in 0..resource_count {
                 graph.bind_stream_arg_resource(AnyResource::BufferArg(BufferInfo::device_mem(
                     4,
                     ash::vk::BufferUsageFlags::TRANSFER_SRC,
                 )));
             }
-            for nodes in harness.nodes_by_cmd {
+            for nodes in nodes_by_cmd {
                 let mut cmd = graph.begin_cmd();
                 for idx in nodes {
                     cmd.push_subresource_access_index(
@@ -14327,6 +14426,73 @@ mod test {
     }
 
     #[test]
+    fn render_pass_merge_rechecks_depth_and_resolve_roles() {
+        use super::RenderPassMergeConflict;
+
+        let hints = &super::RENDER_PASS_MERGE_REJECTIONS;
+        hints.set(super::BranchHints::empty());
+        let info = ImageInfo::image_2d(
+            8,
+            8,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        );
+        let mut resources = vec![AnyResource::ImageArg(info); 5];
+        resources[1] = AnyResource::ImageArg(ImageInfo::image_2d(
+            8,
+            8,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        ));
+        let command = |target, is_attachment, resolve: Option<usize>| {
+            let mut exec = SubpassFixture::depth_attachment_exec(LoadOp::Load, StoreOp::Store);
+            let state = exec.attachments.depth_stencil.as_mut().unwrap();
+            state.attachment.target = target;
+            state.is_attachment = is_attachment;
+            state.resolve = resolve.map(|target| DepthStencilResolve {
+                attachment: Attachment {
+                    target,
+                    ..state.attachment
+                },
+                dst_attachment_idx: 0,
+                depth_mode: None,
+                stencil_mode: None,
+            });
+            exec.attachments.color = SubpassFixture::color_attachment_exec(LoadOp::Load)
+                .attachments
+                .color;
+            exec.attachments.color.insert(0, None);
+            SubpassFixture::subpass_command(vec![exec])
+        };
+        let first = command(0, true, Some(2));
+        let count = |next: &CommandData| {
+            Submission::mergeable_graphics_command_count(
+                &first,
+                std::iter::once((next, false)),
+                &resources,
+            )
+        };
+        let different_depth = command(3, true, Some(2));
+        let different_resolve = command(0, true, Some(4));
+        for (next, conflict) in [
+            (&different_depth, RenderPassMergeConflict::DepthStencil),
+            (
+                &different_resolve,
+                RenderPassMergeConflict::DepthStencilResolve,
+            ),
+        ] {
+            assert_eq!(count(next), 0);
+            assert_eq!(
+                hints.with_borrow_mut(|hints| hints.find((2, 2))),
+                Some((conflict, true))
+            );
+            assert_eq!(count(next), 0);
+            assert_eq!(count(&first), 1);
+            assert_eq!(count(&command(3, false, None)), 1);
+        }
+    }
+
+    #[test]
     fn render_pass_merge_rejection_rechecks_current_pair() {
         let hints = &super::RENDER_PASS_MERGE_REJECTIONS;
         hints.set(super::BranchHints::empty());
@@ -14402,7 +14568,7 @@ mod test {
         assert_eq!(count(&[(&shifted, false), (&compatible, false)]), 0);
         assert_eq!(
             hints.with_borrow_mut(|hints| hints.find((2, 2))),
-            Some((1, true))
+            Some((super::RenderPassMergeConflict::ColorSlot(1), true))
         );
         assert_eq!(count(&[(&shifted, false)]), 0);
         assert_eq!(count(&group), 2);
@@ -14410,24 +14576,17 @@ mod test {
 
     #[test]
     fn render_pass_merge_rejection_requires_two_views_and_compares_aspects() {
-        use super::RenderPassMergeAttachments;
-
+        let slot = super::RenderPassMergeConflict::ColorSlot(0);
         let first = SubpassFixture::color_attachment_exec(LoadOp::Load);
         let mut next = first.clone();
-        assert!(!RenderPassMergeAttachments::color_slot_conflicts(
-            &first, &next, 0,
-        ));
+        assert!(!slot.conflicts(&first, &next));
 
         let state = next.attachments.color_attachment_mut(0).unwrap();
         state.attachment.aspect_mask = vk::ImageAspectFlags::DEPTH;
-        assert!(RenderPassMergeAttachments::color_slot_conflicts(
-            &first, &next, 0,
-        ));
+        assert!(slot.conflicts(&first, &next));
 
         next.attachments.color[0] = None;
-        assert!(!RenderPassMergeAttachments::color_slot_conflicts(
-            &first, &next, 0,
-        ));
+        assert!(!slot.conflicts(&first, &next));
     }
 
     #[test]
@@ -16179,6 +16338,39 @@ mod test {
             plan_commands(&cmds, ScheduleSelection::Node(1)).cmds,
             [1, 2, 3]
         );
+    }
+
+    #[test]
+    fn schedule_shared_slot_rechecks_remapped_and_shorter_commands() {
+        use super::bench::ScheduleBenchHarness;
+
+        let mut graph = ScheduleBenchHarness::shared_array(4, 63, 1).graph;
+        let shared = graph.cmds[0].nodes().last().unwrap();
+        let probe = |graph: &Graph| {
+            Schedule::shared_node_slot(
+                graph
+                    .cmds
+                    .iter()
+                    .map(|cmd| cmd.expect_first_exec().accesses.nodes()),
+            )
+        };
+        assert!((0..64).any(|_| probe(&graph)));
+        let mut schedule = Schedule::default();
+        schedule.plan(&graph, ScheduleSelection::All);
+        assert_eq!(schedule.cmds, [0, 1, 2, 3]);
+
+        // Same shape, but the middle command is independent. Command 2 now outranks it.
+        let mut remap = (0..graph.resources.len()).collect::<Vec<_>>();
+        remap[shared] = graph.cmds[1].nodes().next().unwrap();
+        graph.cmds[1].remap_nodes(&remap);
+        schedule.plan(&graph, ScheduleSelection::All);
+        assert_eq!(schedule.cmds, [0, 2, 3, 1]);
+
+        let mut graph = ScheduleBenchHarness::shared_array(4, 63, 1).graph;
+        assert!((0..64).any(|_| probe(&graph)));
+        graph.cmds[1] = command_with_nodes(&[63]);
+        schedule.plan(&graph, ScheduleSelection::All);
+        assert_eq!(schedule.cmds, [0, 2, 3, 1]);
     }
 
     #[test]

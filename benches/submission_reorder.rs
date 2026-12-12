@@ -116,6 +116,26 @@ fn submission_reorder_bench(c: &mut Criterion) {
         );
     }
 
+    // Keep the declaration count fixed while moving the shared array past private inputs.
+    // The last case has no shared node and must always use the general scheduler.
+    for private_count in [3, 2_047, 2_048] {
+        let submission =
+            ScheduleBenchHarness::shared_array(10, private_count, 2_048 - private_count);
+        let mut planner = ScheduleBenchHarness::default();
+        group.throughput(Throughput::Elements(10));
+        group.bench_function(
+            BenchmarkId::new(
+                "plan",
+                format!("array_10c_2048_inputs_{private_count}_private"),
+            ),
+            |b| {
+                b.iter(|| {
+                    black_box(planner.plan(&submission, None));
+                })
+            },
+        );
+    }
+
     for (fixture_name, file_name) in [
         ("real_game_49", "graph-1783212230368.bin"),
         ("real_game_114", "graph-1783212245365.bin"),
